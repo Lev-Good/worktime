@@ -1361,36 +1361,33 @@ pub fn delete_payment(app: AppHandle, state: State<'_, AppState>, id: String) ->
     Ok(())
 }
 
+/// The notification centre of the active profile only. A reminder raised in one profile says
+/// nothing about another business, and the unread badge in the UI is derived from this list.
 #[tauri::command]
 pub fn list_notifications(state: State<'_, AppState>) -> CmdResult<Vec<NotificationItem>> {
     let conn = lock(&state);
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, title, body, kind, created_at, read FROM notifications
-             ORDER BY created_at DESC LIMIT 120",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(NotificationItem {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                body: row.get(2)?,
-                kind: row.get(3)?,
-                created_at: row.get(4)?,
-                read: row.get::<_, i64>(5)? == 1,
-            })
+    let profile = db::active_profile_id(&conn);
+    let rows = db::notifications_for(&conn, &profile, 120).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| NotificationItem {
+            id: row.id,
+            title: row.title,
+            body: row.body,
+            kind: row.kind,
+            created_at: row.created_at,
+            read: row.read,
         })
-        .map_err(|e| e.to_string())?;
-    Ok(rows.flatten().collect())
+        .collect())
 }
 
 #[tauri::command]
 pub fn mark_notification(state: State<'_, AppState>, id: String, read: bool) -> CmdResult<()> {
     let conn = lock(&state);
+    let profile = db::active_profile_id(&conn);
     conn.execute(
-        "UPDATE notifications SET read = ?1 WHERE id = ?2",
-        params![read as i64, id],
+        "UPDATE notifications SET read = ?1 WHERE id = ?2 AND profile_id = ?3",
+        params![read as i64, id, profile],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -1400,7 +1397,8 @@ pub fn mark_notification(state: State<'_, AppState>, id: String, read: bool) -> 
 pub fn clear_notifications(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     {
         let conn = lock(&state);
-        conn.execute("DELETE FROM notifications", []).map_err(|e| e.to_string())?;
+        let profile = db::active_profile_id(&conn);
+        db::clear_notifications(&conn, &profile).map_err(|e| e.to_string())?;
     }
     let _ = app.emit("state-changed", ());
     Ok(())

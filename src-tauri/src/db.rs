@@ -6,7 +6,7 @@ use std::path::Path;
 /// The schema version this build writes. Every database — brand new or years old — reaches
 /// it by running the same steps, so a fresh install and an upgrade end up identical and the
 /// upgrade path is exercised by every test run.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Minutes without keyboard or mouse input after which a running timer stops charging,
 /// until the user is back. `0` turns the idle pause off.
@@ -148,8 +148,8 @@ fn set_schema_version(conn: &Connection, version: i64) -> rusqlite::Result<()> {
 ///
 /// A version 0 database may be empty (a new install) or full of old rows (an install from
 /// before versions were recorded); step 1 creates the original tables with
-/// `CREATE TABLE IF NOT EXISTS`, so it is a no-op for an existing database, and steps 2 and
-/// 3 then convert and extend whatever was already there.
+/// `CREATE TABLE IF NOT EXISTS`, so it is a no-op for an existing database, and steps 2 to 4
+/// then convert and extend whatever was already there.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let mut version = schema_version(conn)?;
     while version < SCHEMA_VERSION {
@@ -157,6 +157,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             0 => create_initial_schema(conn)?,
             1 => upgrade_money_to_agorot(conn)?,
             2 => add_paused_seconds(conn)?,
+            3 => add_notification_profiles(conn)?,
             // A version this build does not know cannot be migrated forward safely.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
@@ -398,6 +399,25 @@ fn add_paused_seconds(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Version 4: a notification belongs to the profile that received it, so the centre shows the
+/// reminders of one business instead of mixing work and freelance.
+fn add_notification_profiles(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "ALTER TABLE notifications ADD COLUMN profile_id TEXT NOT NULL DEFAULT ''",
+        [],
+    )?;
+    // Everything written before this version came from whichever profile was active then.
+    // A database with no profile at all has nothing to attribute the rows to, and they stay
+    // unowned rather than being lost.
+    conn.execute(
+        "UPDATE notifications SET profile_id = COALESCE(
+             (SELECT id FROM profiles WHERE is_active = 1 LIMIT 1), '')
+         WHERE profile_id = ''",
+        [],
+    )?;
+    Ok(())
+}
+
 fn seed(conn: &Connection) -> rusqlite::Result<()> {
     for (key, value) in DEFAULT_SETTINGS {
         conn.execute(
@@ -618,17 +638,60 @@ pub fn push_notification(
     kind: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO notifications (id, title, body, kind, created_at, read) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+        "INSERT INTO notifications (id, profile_id, title, body, kind, created_at, read)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
         params![
             uuid::Uuid::new_v4().to_string(),
+            profile_id,
             title,
             body,
             kind,
             now_str()
         ],
     )?;
-    let _ = profile_id;
     Ok(())
+}
+
+/// One row of the notification centre, newest first.
+pub struct NotificationRow {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub kind: String,
+    pub created_at: String,
+    pub read: bool,
+}
+
+/// The notification history of a single profile. Notifications raised in another profile are
+/// not part of this business and are not shown here.
+pub fn notifications_for(
+    conn: &Connection,
+    profile_id: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<NotificationRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, body, kind, created_at, read FROM notifications
+         WHERE profile_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![profile_id, limit], |row| {
+        Ok(NotificationRow {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            body: row.get(2)?,
+            kind: row.get(3)?,
+            created_at: row.get(4)?,
+            read: row.get::<_, i64>(5)? == 1,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+/// Clears one profile's history and leaves every other profile's notifications alone.
+pub fn clear_notifications(conn: &Connection, profile_id: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM notifications WHERE profile_id = ?1",
+        params![profile_id],
+    )
 }
 
 /// The hourly rate that applies to a new entry, in agorot: the project's own rate first,
@@ -967,6 +1030,80 @@ mod tests {
         assert_eq!(worked_seconds(600, 600), 0);
         assert_eq!(worked_seconds(600, 900), 0, "a pause cannot invent negative work");
         assert_eq!(worked_seconds(-5, 0), 0);
+    }
+
+    /// A second profile, to prove that notifications do not leak between businesses.
+    fn add_second_profile(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO profiles (id, name, hourly_rate_agorot, currency, color, is_active, created_at)
+             VALUES ('p2', 'פרילנס', 0, 'ILS', '#7c9cff', 0, '2025-01-01T00:00:00')",
+            [],
+        )
+        .expect("second profile");
+    }
+
+    #[test]
+    fn a_notification_belongs_to_the_profile_that_raised_it() {
+        let conn = test_connection();
+        let active = active_profile_id(&conn);
+        add_second_profile(&conn);
+
+        push_notification(&conn, &active, "הטיימר כבוי", "", "reminder").expect("active notice");
+        push_notification(&conn, "p2", "גרסה חדשה", "", "update").expect("other notice");
+
+        let mine = notifications_for(&conn, &active, 120).expect("active list");
+        assert_eq!(mine.len(), 1, "only this profile's notifications are listed");
+        assert_eq!(mine[0].title, "הטיימר כבוי");
+        assert!(!mine[0].read);
+
+        let other = notifications_for(&conn, "p2", 120).expect("other list");
+        assert_eq!(other.len(), 1, "the other profile keeps its own history");
+        assert_eq!(other[0].title, "גרסה חדשה");
+
+        assert!(
+            notifications_for(&conn, "missing", 120).expect("empty list").is_empty(),
+            "an unknown profile has no notifications"
+        );
+    }
+
+    #[test]
+    fn clearing_the_centre_keeps_other_profiles_notifications() {
+        let conn = test_connection();
+        let active = active_profile_id(&conn);
+        add_second_profile(&conn);
+        push_notification(&conn, &active, "שלי", "", "info").expect("active notice");
+        push_notification(&conn, "p2", "של השני", "", "info").expect("other notice");
+
+        assert_eq!(clear_notifications(&conn, &active).expect("clear"), 1);
+
+        assert!(notifications_for(&conn, &active, 120).expect("active list").is_empty());
+        assert_eq!(
+            notifications_for(&conn, "p2", 120).expect("other list").len(),
+            1,
+            "clearing one profile's history must not touch the other's"
+        );
+    }
+
+    #[test]
+    fn upgrading_gives_existing_notifications_to_the_active_profile() {
+        let conn = legacy_database();
+        conn.execute(
+            "INSERT INTO notifications (id, title, body, kind, created_at, read)
+             VALUES ('n1', 'ישנה', '', 'info', '2025-01-05T00:00:00', 0)",
+            [],
+        )
+        .expect("legacy notification");
+
+        migrate(&conn).expect("upgrade");
+
+        let owner: String = conn
+            .query_row("SELECT profile_id FROM notifications WHERE id = 'n1'", [], |row| row.get(0))
+            .expect("owner");
+        assert_eq!(
+            owner, "p1",
+            "a notification written before the upgrade stays visible in the profile that had it"
+        );
+        assert_eq!(notifications_for(&conn, "p1", 120).expect("list").len(), 1);
     }
 
     #[test]

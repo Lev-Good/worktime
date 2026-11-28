@@ -51,7 +51,7 @@ pub fn export_json(conn: &Connection) -> Result<String, String> {
             "projects": dump(conn, "SELECT id, profile_id, client_id, name, description, status, hourly_rate_agorot AS hourly_rate, budget_agorot AS budget, color, archived, created_at FROM projects")?,
             "entries": dump(conn, "SELECT id, profile_id, project_id, client_id, description, started_at, ended_at, duration_sec, rate_agorot AS rate, amount_agorot AS amount, billable, paid, paused_sec, created_at FROM entries")?,
             "payments": dump(conn, "SELECT id, profile_id, client_id, project_id, amount_agorot AS amount, currency, method, note, paid_at, created_at FROM payments")?,
-            "notifications": dump(conn, "SELECT id, title, body, kind, created_at, read FROM notifications")?,
+            "notifications": dump(conn, "SELECT id, profile_id, title, body, kind, created_at, read FROM notifications")?,
             "settings": settings,
         }
     });
@@ -240,10 +240,11 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
 
     for row in array(&payload, "notifications") {
         tx.execute(
-            "INSERT INTO notifications (id, title, body, kind, created_at, read)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO notifications (id, profile_id, title, body, kind, created_at, read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 text(row, "id"),
+                text(row, "profile_id"),
                 text(row, "title"),
                 text(row, "body"),
                 text(row, "kind"),
@@ -253,6 +254,16 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
+
+    // Backups written before notifications belonged to a profile have no owner; hand them to
+    // the profile that is active after the restore instead of leaving them invisible.
+    tx.execute(
+        "UPDATE notifications SET profile_id = COALESCE(
+             (SELECT id FROM profiles WHERE is_active = 1 LIMIT 1), '')
+         WHERE profile_id = ''",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
 
     for row in array(&payload, "settings") {
         let key = text(row, "key");
@@ -371,5 +382,53 @@ mod tests {
             .expect("entry");
         assert_eq!(amount, 12_346, "a current backup keeps its agorot as they are");
         assert_eq!(paused, 600, "paused time survives a backup and restore");
+    }
+
+    #[test]
+    fn a_backup_restores_notifications_to_their_profile() {
+        let source = crate::db::test_connection();
+        let profile = crate::db::active_profile_id(&source);
+        source
+            .execute(
+                "INSERT INTO notifications (id, profile_id, title, body, kind, created_at, read)
+                 VALUES ('n1', ?1, 'הטיימר כבוי', '', 'reminder', '2026-11-02T09:00:00', 0)",
+                params![profile],
+            )
+            .expect("notification");
+        let json = export_json(&source).expect("export");
+
+        let mut restored = crate::db::test_connection();
+        import_json(&mut restored, &json).expect("import");
+
+        let owner: String = restored
+            .query_row("SELECT profile_id FROM notifications WHERE id = 'n1'", [], |row| row.get(0))
+            .expect("notification survives the restore");
+        assert_eq!(owner, profile, "a notification comes back in its own profile");
+    }
+
+    #[test]
+    fn an_old_backup_notification_lands_in_the_restored_profile() {
+        let mut conn = crate::db::test_connection();
+        let payload = json!({
+            "app": "WorkTime",
+            "schema": 2,
+            "data": {
+                "profiles": [{"id": "p1", "name": "old", "hourly_rate": 10_000,
+                    "currency": "ILS", "color": "#7c9cff", "is_active": 1,
+                    "created_at": "2025-01-01T00:00:00"}],
+                "notifications": [{"id": "n7", "title": "ישנה", "body": "", "kind": "info",
+                    "created_at": "2025-01-02T00:00:00", "read": 0}]
+            }
+        });
+
+        import_json(&mut conn, &payload.to_string()).expect("import");
+
+        let owner: String = conn
+            .query_row("SELECT profile_id FROM notifications WHERE id = 'n7'", [], |row| row.get(0))
+            .expect("notification");
+        assert_eq!(
+            owner, "p1",
+            "a notification from before the upgrade still shows up after a restore"
+        );
     }
 }
