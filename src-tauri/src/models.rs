@@ -64,6 +64,9 @@ pub struct Entry {
     pub started_at: String,
     pub ended_at: Option<String>,
     pub duration_sec: i64,
+    /// Seconds inside the entry that were not charged: the machine was asleep or the user
+    /// was away. Shown so a shorter duration is explained instead of mysterious.
+    pub paused_sec: i64,
     pub rate: f64,
     pub amount: f64,
     pub billable: bool,

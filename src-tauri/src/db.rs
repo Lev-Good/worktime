@@ -6,7 +6,7 @@ use std::path::Path;
 /// The schema version this build writes. Every database — brand new or years old — reaches
 /// it by running the same steps, so a fresh install and an upgrade end up identical and the
 /// upgrade path is exercised by every test run.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Minutes without keyboard or mouse input after which a running timer stops charging,
 /// until the user is back. `0` turns the idle pause off.
@@ -158,6 +158,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             1 => upgrade_money_to_agorot(conn)?,
             2 => add_paused_seconds(conn)?,
             3 => add_notification_profiles(conn)?,
+            4 => add_entry_payment_link(conn)?,
             // A version this build does not know cannot be migrated forward safely.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
@@ -418,6 +419,17 @@ fn add_notification_profiles(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Version 5: which payment marked an entry as paid, so deleting or editing that payment
+/// can release exactly the entries it settled instead of guessing.
+fn add_entry_payment_link(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("ALTER TABLE entries ADD COLUMN payment_id TEXT", [])?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_entries_payment ON entries(payment_id)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn seed(conn: &Connection) -> rusqlite::Result<()> {
     for (key, value) in DEFAULT_SETTINGS {
         conn.execute(
@@ -478,6 +490,21 @@ pub fn setting_bool(conn: &Connection, key: &str, fallback: bool) -> bool {
     setting(conn, key)
         .map(|v| v == "true" || v == "1")
         .unwrap_or(fallback)
+}
+
+/// The currency of a profile, falling back to the global setting for a profile that has
+/// none. Money belongs to the profile, not to the machine: two businesses can bill in two
+/// currencies.
+pub fn profile_currency(conn: &Connection, profile_id: &str) -> String {
+    conn.query_row(
+        "SELECT currency FROM profiles WHERE id = ?1",
+        params![profile_id],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .map(|currency| currency.trim().to_string())
+    .filter(|currency| !currency.is_empty())
+    .unwrap_or_else(|| setting_or(conn, "currency", "ILS"))
 }
 
 pub fn all_settings(conn: &Connection) -> HashMap<String, String> {
@@ -692,6 +719,174 @@ pub fn clear_notifications(conn: &Connection, profile_id: &str) -> rusqlite::Res
         "DELETE FROM notifications WHERE profile_id = ?1",
         params![profile_id],
     )
+}
+
+/// What the payment form supplied. A plain struct, free of Tauri, so the settlement rules can
+/// be unit tested against a real database.
+pub struct PaymentDraft<'a> {
+    pub client_id: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+    pub amount: f64,
+    pub method: &'a str,
+    pub note: &'a str,
+    pub paid_at: &'a str,
+    pub mark_entries_paid: bool,
+}
+
+/// Records a payment and settles the entries it covers.
+///
+/// `markEntriesPaid` used to mark every matching entry paid no matter how much was paid, so a
+/// small payment could wipe a whole month of debt. The amount is now spent on the oldest unpaid
+/// entries in the filter, and only entries it fully covers are marked, so "pending payment"
+/// stays the money that is really still owed.
+pub fn save_payment(
+    conn: &Connection,
+    profile_id: &str,
+    payment_id: &str,
+    draft: &PaymentDraft,
+) -> Result<(), String> {
+    let amount_agorot = to_agorot(draft.amount);
+    if amount_agorot <= 0 {
+        return Err("יש להזין סכום חיובי".into());
+    }
+
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM payments WHERE id = ?1 AND profile_id = ?2",
+            params![payment_id, profile_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        conn.execute(
+            "UPDATE payments SET client_id = ?1, project_id = ?2, amount_agorot = ?3,
+                method = ?4, note = ?5, paid_at = ?6
+             WHERE id = ?7 AND profile_id = ?8",
+            params![
+                draft.client_id,
+                draft.project_id,
+                amount_agorot,
+                draft.method,
+                draft.note,
+                draft.paid_at,
+                payment_id,
+                profile_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "INSERT INTO payments (id, profile_id, client_id, project_id, amount_agorot,
+                currency, method, note, paid_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                payment_id,
+                profile_id,
+                draft.client_id,
+                draft.project_id,
+                amount_agorot,
+                profile_currency(conn, profile_id),
+                draft.method,
+                draft.note,
+                draft.paid_at,
+                now_str()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // Start from a clean slate: an edit may have changed the amount or the client, and the
+    // entries the payment settled before must not keep the old, now-wrong state.
+    conn.execute(
+        "UPDATE entries SET paid = 0, payment_id = NULL WHERE payment_id = ?1",
+        params![payment_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    if draft.mark_entries_paid {
+        settle_entries(conn, profile_id, payment_id, draft, amount_agorot)?;
+    }
+    Ok(())
+}
+
+/// Marks the oldest unpaid entries the amount covers as settled by `payment_id`.
+///
+/// Allocation stops at the first entry the remaining amount does not fully cover, so the
+/// entries a payment settles are a contiguous oldest-first run rather than an arbitrary
+/// subset. A payment too small for the next entry settles nothing and stays a partial payment
+/// against it, which is exactly what the unpaid total should keep showing.
+fn settle_entries(
+    conn: &Connection,
+    profile_id: &str,
+    payment_id: &str,
+    draft: &PaymentDraft,
+    amount_agorot: i64,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, amount_agorot FROM entries
+             WHERE profile_id = ?1 AND billable = 1 AND paid = 0
+               AND (?2 IS NULL OR client_id = ?2)
+               AND (?3 IS NULL OR project_id = ?3)
+             ORDER BY started_at ASC, id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, i64)> = stmt
+        .query_map(params![profile_id, draft.client_id, draft.project_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    let mut spent = 0_i64;
+    for (entry_id, amount) in rows {
+        if amount > 0 && spent + amount > amount_agorot {
+            break;
+        }
+        conn.execute(
+            "UPDATE entries SET paid = 1, payment_id = ?1 WHERE id = ?2",
+            params![payment_id, entry_id],
+        )
+        .map_err(|e| e.to_string())?;
+        spent += amount;
+    }
+    Ok(())
+}
+
+/// Deleting a payment also releases the entries it settled: a payment recorded by mistake must
+/// not leave the debt marked as paid with nothing behind it.
+pub fn delete_payment(conn: &Connection, payment_id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE entries SET paid = 0, payment_id = NULL WHERE payment_id = ?1",
+        params![payment_id],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM payments WHERE id = ?1", params![payment_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// How many other entries of the profile share any part of `[start, end)`.
+///
+/// A running entry has no end yet, so it is treated as reaching far into the future: adding a
+/// record that covers the minutes the timer is already charging would duplicate them.
+pub fn overlapping_entries(
+    conn: &Connection,
+    profile_id: &str,
+    entry_id: Option<&str>,
+    start: &str,
+    end: &str,
+) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM entries
+         WHERE profile_id = ?1 AND id <> ?2
+           AND started_at < ?3
+           AND COALESCE(ended_at, '9999-12-31T23:59:59') > ?4",
+        params![profile_id, entry_id.unwrap_or(""), end, start],
+        |row| row.get(0),
+    )
+    .unwrap_or(0)
 }
 
 /// The hourly rate that applies to a new entry, in agorot: the project's own rate first,
@@ -1106,6 +1301,232 @@ mod tests {
         assert_eq!(notifications_for(&conn, "p1", 120).expect("list").len(), 1);
     }
 
+    fn payment_draft<'a>(client: Option<&'a str>, amount: f64, mark: bool) -> PaymentDraft<'a> {
+        PaymentDraft {
+            client_id: client,
+            project_id: None,
+            amount,
+            method: "bank",
+            note: "",
+            paid_at: "2026-11-10T10:00:00",
+            mark_entries_paid: mark,
+        }
+    }
+
+    /// Three one-hour entries of 60 each for client c1, all billable and unpaid.
+    fn payment_fixture() -> Connection {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        conn.execute(
+            "INSERT INTO clients (id, profile_id, name, created_at)
+             VALUES ('c1', ?1, 'client', '2026-01-01T00:00:00')",
+            params![profile],
+        )
+        .expect("client");
+        for (id, day) in [("e1", "01"), ("e2", "02"), ("e3", "03")] {
+            conn.execute(
+                "INSERT INTO entries (id, profile_id, project_id, client_id, description,
+                    started_at, ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid,
+                    created_at)
+                 VALUES (?1, ?2, NULL, 'c1', '', ?3, ?3, 3600, 10000, 6000, 1, 0, ?3)",
+                params![id, profile, format!("2026-11-{day}T09:00:00")],
+            )
+            .expect("entry");
+        }
+        conn
+    }
+
+    fn paid_ids(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT id FROM entries WHERE paid = 1 ORDER BY started_at, id")
+            .expect("query");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("rows")
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn a_payment_settles_only_the_entries_it_covers_oldest_first() {
+        let conn = payment_fixture();
+        let profile = active_profile_id(&conn);
+
+        save_payment(
+            &conn,
+            &profile,
+            "pay1",
+            &payment_draft(Some("c1"), 130.0, true),
+        )
+        .expect("payment");
+
+        assert_eq!(paid_ids(&conn), vec!["e1", "e2"], "120 is covered, the third 60 is not");
+        let linked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE payment_id = 'pay1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(linked, 2, "the payment remembers exactly what it settled");
+    }
+
+    #[test]
+    fn a_payment_that_covers_everything_settles_the_whole_filter() {
+        let conn = payment_fixture();
+        let profile = active_profile_id(&conn);
+
+        save_payment(
+            &conn,
+            &profile,
+            "pay1",
+            &payment_draft(Some("c1"), 180.0, true),
+        )
+        .expect("payment");
+
+        assert_eq!(paid_ids(&conn), vec!["e1", "e2", "e3"]);
+    }
+
+    #[test]
+    fn a_payment_too_small_for_the_next_entry_settles_nothing() {
+        let conn = payment_fixture();
+        let profile = active_profile_id(&conn);
+
+        save_payment(
+            &conn,
+            &profile,
+            "pay1",
+            &payment_draft(Some("c1"), 50.0, true),
+        )
+        .expect("payment");
+
+        assert!(
+            paid_ids(&conn).is_empty(),
+            "a partial payment leaves the entry unpaid instead of wiping it"
+        );
+        let payments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM payments", [], |row| row.get(0))
+            .expect("payments");
+        assert_eq!(payments, 1, "the payment itself is still recorded");
+    }
+
+    #[test]
+    fn editing_a_payment_replaces_what_it_had_settled() {
+        let conn = payment_fixture();
+        let profile = active_profile_id(&conn);
+
+        save_payment(
+            &conn,
+            &profile,
+            "pay1",
+            &payment_draft(Some("c1"), 130.0, true),
+        )
+        .expect("payment");
+        assert_eq!(paid_ids(&conn), vec!["e1", "e2"]);
+
+        save_payment(
+            &conn,
+            &profile,
+            "pay1",
+            &payment_draft(Some("c1"), 50.0, true),
+        )
+        .expect("edit");
+
+        assert!(
+            paid_ids(&conn).is_empty(),
+            "the smaller amount no longer covers an entry"
+        );
+        let payments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM payments", [], |row| row.get(0))
+            .expect("payments");
+        assert_eq!(payments, 1, "an edit changes the payment instead of adding another");
+    }
+
+    #[test]
+    fn deleting_a_payment_releases_the_entries_it_settled() {
+        let conn = payment_fixture();
+        let profile = active_profile_id(&conn);
+
+        save_payment(
+            &conn,
+            &profile,
+            "pay1",
+            &payment_draft(Some("c1"), 180.0, true),
+        )
+        .expect("payment");
+        assert_eq!(paid_ids(&conn).len(), 3);
+
+        delete_payment(&conn, "pay1").expect("delete");
+
+        assert!(paid_ids(&conn).is_empty(), "the debt is outstanding again");
+        let linked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE payment_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(linked, 0);
+    }
+
+    #[test]
+    fn a_payment_uses_the_currency_of_its_profile() {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        conn.execute(
+            "UPDATE profiles SET currency = 'USD' WHERE id = ?1",
+            params![profile],
+        )
+        .expect("currency");
+
+        save_payment(&conn, &profile, "pay1", &payment_draft(None, 100.0, false))
+            .expect("payment");
+
+        let currency: String = conn
+            .query_row("SELECT currency FROM payments WHERE id = 'pay1'", [], |row| {
+                row.get(0)
+            })
+            .expect("payment");
+        assert_eq!(
+            currency, "USD",
+            "the profile decides the currency, not the machine-wide setting"
+        );
+    }
+
+    #[test]
+    fn overlaps_are_found_but_touching_edges_are_not() {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        conn.execute(
+            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
+                ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
+             VALUES ('e1', ?1, NULL, NULL, '', '2026-11-01T09:00:00', '2026-11-01T10:00:00',
+                3600, 10000, 10000, 1, 0, '2026-11-01T09:00:00')",
+            params![profile],
+        )
+        .expect("entry");
+
+        assert_eq!(
+            overlapping_entries(&conn, &profile, None, "2026-11-01T09:30:00", "2026-11-01T09:45:00"),
+            1
+        );
+        assert_eq!(
+            overlapping_entries(&conn, &profile, None, "2026-11-01T10:00:00", "2026-11-01T11:00:00"),
+            0,
+            "back-to-back entries share an edge, not time"
+        );
+        assert_eq!(
+            overlapping_entries(
+                &conn,
+                &profile,
+                Some("e1"),
+                "2026-11-01T09:30:00",
+                "2026-11-01T09:45:00"
+            ),
+            0,
+            "an entry does not overlap itself while being edited"
+        );
+    }
+
     #[test]
     fn a_fresh_database_is_created_at_the_current_schema_version() {
         let conn = test_connection();
@@ -1208,6 +1629,24 @@ mod tests {
             .query_row("SELECT value FROM settings WHERE key = 'currency'", [], |row| row.get(0))
             .expect("settings survive the rebuild");
         assert_eq!(currency, "ILS");
+    }
+
+    #[test]
+    fn upgrading_leaves_paid_entries_unlinked_until_a_payment_settles_them() {
+        let conn = legacy_database();
+
+        migrate(&conn).expect("upgrade");
+
+        let (paid, payment_id): (i64, Option<String>) = conn
+            .query_row("SELECT paid, payment_id FROM entries WHERE id = 'e1'", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("entry");
+        assert_eq!(paid, 1, "an entry that was already paid stays paid");
+        assert_eq!(
+            payment_id, None,
+            "it predates payment links, so no payment claims to have settled it"
+        );
     }
 
     #[test]

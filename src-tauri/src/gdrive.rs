@@ -542,10 +542,24 @@ pub async fn restore(app: &AppHandle, file_id: &str) -> Result<(), String> {
     }
     let raw = response.text().await.map_err(|e| e.to_string())?;
 
+    // A restore replaces every table, so keep what is here as a local file first: a wrong
+    // file picked by mistake is otherwise unrecoverable.
+    let safety = crate::commands::write_local_backup(app).ok();
+
     {
         let state = app.state::<AppState>();
         let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         crate::backup::import_json(&mut conn, &raw)?;
+        if let Some(path) = safety {
+            let profile = crate::db::active_profile_id(&conn);
+            let _ = crate::db::push_notification(
+                &conn,
+                &profile,
+                "גיבוי בטיחות לפני שחזור",
+                &format!("הנתונים שהיו לפני השחזור נשמרו בקובץ: {path}"),
+                "info",
+            );
+        }
     }
     crate::tray::refresh(app);
     let _ = app.emit("state-changed", ());

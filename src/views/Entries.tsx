@@ -300,6 +300,14 @@ export default function Entries() {
                     </td>
                     <td style={{ maxWidth: 260 }}>
                       <span className="muted small">{entry.description || "—"}</span>
+                      {entry.pausedSec > 0 && (
+                        <div
+                          className="muted small"
+                          title="זמן שבו המחשב היה בשינה או שלא הייתה פעילות, ולכן אינו מחויב"
+                        >
+                          מושהה {fmtHM(entry.pausedSec)}
+                        </div>
+                      )}
                     </td>
                     <td className="num strong">{fmtHM(entry.durationSec)}</td>
                     <td className="num">{fmtMoney(entry.amount, currency)}</td>

@@ -54,6 +54,7 @@ export type Entry = {
   startedAt: string;
   endedAt: string | null;
   durationSec: number;
+  pausedSec: number;
   rate: number;
   amount: number;
   billable: boolean;

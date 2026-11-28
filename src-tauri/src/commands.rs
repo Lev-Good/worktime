@@ -13,7 +13,7 @@ type CmdResult<T> = Result<T, String>;
 
 const ENTRY_SELECT: &str = "SELECT e.id, e.profile_id, e.project_id, p.name, e.client_id, c.name,
         e.description, e.started_at, e.ended_at, e.duration_sec, e.rate_agorot, e.amount_agorot,
-        e.billable, e.paid
+        e.billable, e.paid, e.paused_sec
      FROM entries e
      LEFT JOIN projects p ON p.id = e.project_id
      LEFT JOIN clients c ON c.id = e.client_id";
@@ -34,6 +34,7 @@ fn map_entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
         amount: db::to_shekels(row.get(11)?),
         billable: row.get::<_, i64>(12)? == 1,
         paid: row.get::<_, i64>(13)? == 1,
+        paused_sec: row.get(14)?,
     })
 }
 
@@ -758,7 +759,7 @@ mod entries_tests {
 pub fn start_timer(app: AppHandle, state: State<'_, AppState>, project_id: Option<String>, description: Option<String>) -> CmdResult<TimerSnapshot> {
     {
         let conn = lock(&state);
-        stop_active(&conn)?;
+        let _ = stop_active(&conn)?;
         let profile = db::active_profile_id(&conn);
         let client_id: Option<String> = match &project_id {
             Some(pid) => conn
@@ -796,7 +797,9 @@ pub fn start_timer(app: AppHandle, state: State<'_, AppState>, project_id: Optio
     Ok(timer_snapshot(&app))
 }
 
-fn stop_active(conn: &Connection) -> Result<(), String> {
+/// Closes the running entry and returns the number of seconds it was credited with, or
+/// `None` when there was nothing to stop.
+fn stop_active(conn: &Connection) -> Result<Option<i64>, String> {
     db::sync_active_entry(conn);
     // The rate is read in agorot straight from the row, so the price is computed once,
     // in integers, without a shekel round trip in between.
@@ -820,15 +823,16 @@ fn stop_active(conn: &Connection) -> Result<(), String> {
             params![db::now_str(), seconds, amount, id],
         )
         .map_err(|e| e.to_string())?;
+        return Ok(Some(seconds));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command]
 pub fn stop_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
     {
         let conn = lock(&state);
-        stop_active(&conn)?;
+        let _ = stop_active(&conn)?;
     }
     broadcast(&app);
     Ok(timer_snapshot(&app))
@@ -850,6 +854,11 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
     {
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
+        // Two records covering the same minutes would double-bill that time, so a new or
+        // edited entry may not overlap any other entry of the same profile.
+        if db::overlapping_entries(&conn, &profile, entry.id.as_deref(), &start, &end) > 0 {
+            return Err("טווח הזמנים חופף לרשומת עבודה אחרת".into());
+        }
         let client_id: Option<String> = match &entry.project_id {
             Some(pid) => conn
                 .query_row(
@@ -870,7 +879,8 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
             conn.execute(
                 "UPDATE entries SET project_id = ?1, client_id = ?2, description = ?3, started_at = ?4,
                     ended_at = ?5, duration_sec = ?6, rate_agorot = ?7, amount_agorot = ?8,
-                    billable = ?9, paid = ?10
+                    billable = ?9, paid = ?10,
+                    payment_id = CASE WHEN ?10 = 0 THEN NULL ELSE payment_id END
                  WHERE id = ?11",
                 params![
                     entry.project_id,
@@ -929,8 +939,12 @@ pub fn delete_entry(app: AppHandle, state: State<'_, AppState>, id: String) -> C
 pub fn set_entry_paid(app: AppHandle, state: State<'_, AppState>, id: String, paid: bool) -> CmdResult<()> {
     {
         let conn = lock(&state);
+        // Un-marking an entry also forgets the payment that had settled it, so the entry
+        // is not silently re-linked the next time that payment is edited.
         conn.execute(
-            "UPDATE entries SET paid = ?1 WHERE id = ?2",
+            "UPDATE entries SET paid = ?1,
+                payment_id = CASE WHEN ?1 = 1 THEN payment_id ELSE NULL END
+             WHERE id = ?2",
             params![paid as i64, id],
         )
         .map_err(|e| e.to_string())?;
@@ -1269,82 +1283,23 @@ pub fn list_payments(state: State<'_, AppState>) -> CmdResult<Vec<Payment>> {
 
 #[tauri::command]
 pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: PaymentInput) -> CmdResult<()> {
-    let amount_agorot = db::to_agorot(payment.amount);
-    if amount_agorot <= 0 {
-        return Err("יש להזין סכום חיובי".into());
-    }
     {
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
-        let currency = db::setting_or(&conn, "currency", "ILS");
-        if let Some(id) = &payment.id {
-            conn.execute(
-                "UPDATE payments SET client_id = ?1, project_id = ?2, amount_agorot = ?3,
-                    method = ?4, note = ?5, paid_at = ?6 WHERE id = ?7",
-                params![
-                    payment.client_id,
-                    payment.project_id,
-                    amount_agorot,
-                    payment.method,
-                    payment.note,
-                    payment.paid_at,
-                    id
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT INTO payments (id, profile_id, client_id, project_id, amount_agorot,
-                    currency, method, note, paid_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    uuid::Uuid::new_v4().to_string(),
-                    profile,
-                    payment.client_id,
-                    payment.project_id,
-                    amount_agorot,
-                    currency,
-                    payment.method,
-                    payment.note,
-                    payment.paid_at,
-                    db::now_str()
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        if payment.mark_entries_paid {
-            match (&payment.client_id, &payment.project_id) {
-                (Some(cid), Some(pid)) => {
-                    conn.execute(
-                        "UPDATE entries SET paid = 1 WHERE profile_id = ?1 AND client_id = ?2 AND project_id = ?3 AND billable = 1",
-                        params![profile, cid, pid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                (Some(cid), None) => {
-                    conn.execute(
-                        "UPDATE entries SET paid = 1 WHERE profile_id = ?1 AND client_id = ?2 AND billable = 1",
-                        params![profile, cid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                (None, Some(pid)) => {
-                    conn.execute(
-                        "UPDATE entries SET paid = 1 WHERE profile_id = ?1 AND project_id = ?2 AND billable = 1",
-                        params![profile, pid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                (None, None) => {
-                    conn.execute(
-                        "UPDATE entries SET paid = 1 WHERE profile_id = ?1 AND billable = 1",
-                        params![profile],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+        let id = payment
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let draft = db::PaymentDraft {
+            client_id: payment.client_id.as_deref(),
+            project_id: payment.project_id.as_deref(),
+            amount: payment.amount,
+            method: &payment.method,
+            note: &payment.note,
+            paid_at: &payment.paid_at,
+            mark_entries_paid: payment.mark_entries_paid,
+        };
+        db::save_payment(&conn, &profile, &id, &draft)?;
     }
     broadcast(&app);
     Ok(())
@@ -1354,8 +1309,7 @@ pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: Payment
 pub fn delete_payment(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
         let conn = lock(&state);
-        conn.execute("DELETE FROM payments WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
+        db::delete_payment(&conn, &id)?;
     }
     broadcast(&app);
     Ok(())
@@ -1555,15 +1509,53 @@ pub fn delete_profile(app: AppHandle, state: State<'_, AppState>, id: String) ->
     Ok(())
 }
 
+/// Minutes and hours as a short Hebrew label, for notification bodies.
+fn duration_label(seconds: i64) -> String {
+    let minutes = (seconds.max(0) + 30) / 60;
+    if minutes >= 60 {
+        format!("{} ש׳ ו-{} דק׳", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} דק׳")
+    }
+}
+
 #[tauri::command]
 pub fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
         let conn = lock(&state);
-        stop_active(&conn)?;
+        // Choosing the profile that is already active must not stop the running timer.
+        if db::active_profile_id(&conn) == id {
+            return Ok(());
+        }
+        // Switching closes the running entry; say so in the profile that owned it, because
+        // otherwise the timer just disappears and the time looks lost.
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM entries WHERE ended_at IS NULL
+                 ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let stopped = stop_active(&conn)?;
         conn.execute("UPDATE profiles SET is_active = 0", [])
             .map_err(|e| e.to_string())?;
         conn.execute("UPDATE profiles SET is_active = 1 WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        if let (Some(owner), Some(seconds)) = (owner, stopped) {
+            let _ = db::push_notification(
+                &conn,
+                &owner,
+                "הטיימר הופסק עם החלפת הפרופיל",
+                &format!(
+                    "רשומת העבודה נסגרה ונשמרה ({}). הפעם הבאה תמשיך בפרופיל החדש.",
+                    duration_label(seconds)
+                ),
+                "warning",
+            );
+        }
     }
     broadcast(&app);
     Ok(())
@@ -1632,13 +1624,17 @@ pub fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
-#[tauri::command]
-pub fn backup_local(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
+/// Writes a full export to the local backups folder and returns its path.
+///
+/// Used both by the manual backup button and by the Google Drive restore, which saves the
+/// current data here before replacing everything.
+pub(crate) fn write_local_backup(app: &AppHandle) -> CmdResult<String> {
     let json = {
-        let conn = lock(&state);
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         crate::backup::export_json(&conn)?
     };
-    let dir = dirs_backup_dir(&app)?.join("backups");
+    let dir = dirs_backup_dir(app)?.join("backups");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!(
         "worktime-{}.json",
@@ -1646,6 +1642,11 @@ pub fn backup_local(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Str
     ));
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn backup_local(app: AppHandle) -> CmdResult<String> {
+    write_local_backup(&app)
 }
 
 #[tauri::command]
@@ -1780,7 +1781,8 @@ mod tests {
         db::set_setting(&conn, "roundingMinutes", "15").expect("setting");
         db::insert_test_running_entry(&conn, "running", &profile, 301, 12_000);
 
-        stop_active(&conn).expect("stop");
+        let stopped = stop_active(&conn).expect("stop");
+        assert_eq!(stopped, Some(900), "the caller gets back the seconds it closed");
 
         let (ended_at, duration_sec, amount): (Option<String>, i64, i64) = conn
             .query_row(
@@ -1800,7 +1802,7 @@ mod tests {
         let profile = db::active_profile_id(&conn);
         db::insert_test_running_entry(&conn, "running", &profile, 600, 10_000);
 
-        stop_active(&conn).expect("first stop");
+        let _ = stop_active(&conn).expect("first stop");
         let closed: (i64, i64) = conn
             .query_row(
                 "SELECT duration_sec, amount_agorot FROM entries WHERE id = 'running'",
@@ -1811,7 +1813,11 @@ mod tests {
             )
             .expect("entry");
 
-        stop_active(&conn).expect("second stop is a no-op");
+        assert_eq!(
+            stop_active(&conn).expect("second stop is a no-op"),
+            None,
+            "nothing was running to close"
+        );
 
         let after: (i64, i64, i64) = conn
             .query_row(
