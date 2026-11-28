@@ -49,7 +49,13 @@ export function settingString(settings: Settings, key: string, fallback = ""): s
 }
 
 export function settingNumber(settings: Settings, key: string, fallback: number): number {
-  const value = Number(String(settings[key] ?? "").replace(",", "."));
+  const raw = String(settings[key] ?? "")
+    .replace(",", ".")
+    .trim();
+  // A blank value means "not set", not zero: `Number("")` is 0, which would silently turn
+  // off the daily goal or make the floating clock fully transparent.
+  if (raw === "") return fallback;
+  const value = Number(raw);
   return Number.isFinite(value) ? value : fallback;
 }
 

@@ -120,7 +120,16 @@ export function relativeDay(value: string): string {
   return fmtDate(day);
 }
 
-export function clampNumber(value: string, fallback: number): number {
-  const parsed = Number(value.replace(",", "."));
-  return Number.isFinite(parsed) ? parsed : fallback;
+export function clampNumber(
+  value: string,
+  fallback: number,
+  min?: number,
+  max?: number
+): number {
+  const raw = value.trim().replace(",", ".");
+  const parsed = raw === "" ? Number.NaN : Number(raw);
+  let result = Number.isFinite(parsed) ? parsed : fallback;
+  if (min !== undefined) result = Math.max(min, result);
+  if (max !== undefined) result = Math.min(max, result);
+  return result;
 }

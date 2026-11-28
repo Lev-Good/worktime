@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, listen } from "./lib/api";
 import { AppContext, type View } from "./lib/store";
 import type { Bootstrap, Client, NotificationItem, Project, TimerSnapshot } from "./lib/types";
@@ -40,6 +40,10 @@ const TITLES: Record<View, { title: string; sub: string }> = {
 
 export default function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
+  // The last successful bootstrap, kept in a ref so `refreshAll` stays a stable callback.
+  // When it changed identity the listener effect below re-subscribed on every backend
+  // event, and anything emitted during the swap (a tray `navigate`, a tick) was lost.
+  const bootRef = useRef<Bootstrap | null>(null);
   const [timer, setTimer] = useState<TimerSnapshot | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
@@ -56,6 +60,7 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       const next = await api.bootstrap();
+      bootRef.current = next;
       setBoot(next);
       setTimer(next.timer);
       const [projectList, clientList, notificationList] = await Promise.all([
@@ -69,10 +74,10 @@ export default function App() {
       setReloadKey((key) => key + 1);
     } catch (error) {
       const text = errorText(error);
-      if (!boot) setFatal(text);
+      if (!bootRef.current) setFatal(text);
       notify(text, "error");
     }
-  }, [boot, notify]);
+  }, [notify]);
 
   useEffect(() => {
     void refreshAll();

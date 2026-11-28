@@ -34,8 +34,10 @@ function NumberSetting({
         step={step}
         value={text}
         onChange={(event) => setText(event.target.value)}
-        onBlur={() => onSave(clampNumber(text, value))}
-        onKeyDown={(event) => event.key === "Enter" && onSave(clampNumber(text, value))}
+        onBlur={() => onSave(clampNumber(text, value, min, max))}
+        onKeyDown={(event) =>
+          event.key === "Enter" && onSave(clampNumber(text, value, min, max))
+        }
       />
     </Field>
   );

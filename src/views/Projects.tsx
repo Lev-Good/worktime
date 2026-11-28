@@ -26,7 +26,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 export default function Projects() {
-  const { currency, clients, notify, reloadKey } = useApp();
+  const { currency, clients, notify, reloadKey, profiles } = useApp();
   const [items, setItems] = useState<Project[]>([]);
   const [filter, setFilter] = useState<"active" | "all" | "archived">("active");
   const [draft, setDraft] = useState<ProjectInput | null>(null);
@@ -80,6 +80,14 @@ export default function Projects() {
 
   const clientOptions = clients.map((client) => ({ value: client.id, label: client.name }));
 
+  // The rate that actually prices a project's hours: its own, then the client's, then the
+  // profile's — the same order `db::resolve_rate_agorot` uses in the backend.
+  const profileRate = profiles.find((profile) => profile.isActive)?.hourlyRate || 0;
+  const rateOf = (project: Project) =>
+    project.hourlyRate ||
+    clients.find((client) => client.id === project.clientId)?.hourlyRate ||
+    profileRate;
+
   return (
     <div className="page">
       <div className="page-head">
@@ -127,8 +135,7 @@ export default function Projects() {
       ) : (
         <div className="grid grid-3">
           {filtered.map((project) => {
-            const rate = project.hourlyRate ?? 0;
-            const value = rate * (project.totalSeconds / 3600);
+            const value = rateOf(project) * (project.totalSeconds / 3600);
             const budgetProgress =
               project.budget && project.budget > 0 ? Math.min(1, value / project.budget) : null;
             return (

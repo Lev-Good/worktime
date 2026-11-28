@@ -20,6 +20,7 @@ export default function Notifications() {
   const [idleMinutes, setIdleMinutes] = useState(settingNumber(settings, "idleReminderMinutes", 45));
   const [workStart, setWorkStart] = useState(settingString(settings, "workStart", "09:00"));
   const [workEnd, setWorkEnd] = useState(settingString(settings, "workEnd", "18:00"));
+  const [goalHours, setGoalHours] = useState(settingNumber(settings, "dailyGoalHours", 8));
 
   const load = () => {
     api
@@ -34,6 +35,7 @@ export default function Notifications() {
     setIdleMinutes(settingNumber(settings, "idleReminderMinutes", 45));
     setWorkStart(settingString(settings, "workStart", "09:00"));
     setWorkEnd(settingString(settings, "workEnd", "18:00"));
+    setGoalHours(settingNumber(settings, "dailyGoalHours", 8));
   }, [settings]);
 
   const update = async (key: string, value: string) => {
@@ -161,8 +163,9 @@ export default function Notifications() {
                   type="number"
                   min={0}
                   step="0.5"
-                  value={settingNumber(settings, "dailyGoalHours", 8)}
-                  onChange={(event) => void update("dailyGoalHours", event.target.value)}
+                  value={goalHours}
+                  onChange={(event) => setGoalHours(Number(event.target.value))}
+                  onBlur={() => void update("dailyGoalHours", String(goalHours))}
                 />
               </Field>
               <Field label="תחילת יום עבודה">

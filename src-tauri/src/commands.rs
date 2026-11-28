@@ -1190,8 +1190,8 @@ pub fn export_report_csv(app: AppHandle, state: State<'_, AppState>, from: Strin
     for entry in &data.entries {
         let hours = (entry.duration_sec as f64 / 3600.0 * 100.0).round() / 100.0;
         let row = [
-            entry.started_at[..10].to_string(),
-            entry.started_at[11..16].to_string(),
+            entry.started_at.get(..10).unwrap_or("").to_string(),
+            entry.started_at.get(11..16).unwrap_or("").to_string(),
             entry
                 .ended_at
                 .as_ref()

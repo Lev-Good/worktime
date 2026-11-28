@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { api, listen } from "./lib/api";
 import { Icon } from "./components/Icon";
 import { fmtClock, fmtMoney } from "./lib/format";
-import { settingBoolean, settingNumber } from "./lib/store";
+import { settingBoolean, settingNumber, settingString } from "./lib/store";
 import type { Project, Settings, TimerSnapshot } from "./lib/types";
 import "./styles.css";
 
@@ -42,6 +42,8 @@ function Floating() {
   const showSeconds = settingBoolean(settings, "floatingSeconds", true);
   const compact = settingBoolean(settings, "floatingCompact", false);
   const opacity = settingNumber(settings, "floatingOpacity", 0.94);
+  // The hourly rate is money in the configured currency, which is not always shekels.
+  const currency = settingString(settings, "currency", "ILS");
 
   const toggle = async () => {
     setBusy(true);
@@ -71,7 +73,7 @@ function Floating() {
         </div>
         <div className="floating-meta">
           {running
-            ? `${timer?.projectName ?? "ללא פרויקט"}${timer?.rate ? ` · ${fmtMoney(timer.rate)}/ש׳` : ""}`
+            ? `${timer?.projectName ?? "ללא פרויקט"}${timer?.rate ? ` · ${fmtMoney(timer.rate, currency)}/ש׳` : ""}`
             : "לא פעיל · לחצו להתחלה"}
         </div>
       </div>

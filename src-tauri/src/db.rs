@@ -150,18 +150,42 @@ fn set_schema_version(conn: &Connection, version: i64) -> rusqlite::Result<()> {
 /// before versions were recorded); step 1 creates the original tables with
 /// `CREATE TABLE IF NOT EXISTS`, so it is a no-op for an existing database, and steps 2 and
 /// 3 then convert and extend whatever was already there.
+///
+/// Each step and the version stamp recording it are written in **one** transaction, so a
+/// database can only ever be seen as "not started" or "finished" for a given step. Stamping
+/// the version outside the step's transaction leaves a window where a crash produces a
+/// database that is already converted but still labelled with the old version: the next
+/// start would convert it a second time, and the columns it expects are gone by then, so the
+/// application would not open at all.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let mut version = schema_version(conn)?;
+    // A database written by a newer build has columns and meanings this build does not know.
+    // Migrating it is not possible, and writing to it anyway would corrupt data on a mere
+    // downgrade, so refuse it and say why.
+    if version > SCHEMA_VERSION {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some(format!(
+                "מסד הנתונים נוצר בגרסה חדשה יותר (סכימה {version}) מזו שהתוכנה מכירה ({SCHEMA_VERSION}). \
+                 יש לעדכן את WorkTime במקום לפתוח אותו עם גרסה ישנה."
+            )),
+        ));
+    }
     while version < SCHEMA_VERSION {
+        let tx = conn.unchecked_transaction()?;
         match version {
-            0 => create_initial_schema(conn)?,
-            1 => upgrade_money_to_agorot(conn)?,
-            2 => add_paused_seconds(conn)?,
-            // A version this build does not know cannot be migrated forward safely.
+            0 => create_initial_schema(&tx)?,
+            // `upgrade_money_to_agorot` deliberately does not open its own transaction: it
+            // runs inside this one, together with the version stamp below.
+            1 => upgrade_money_to_agorot(&tx)?,
+            2 => add_paused_seconds(&tx)?,
+            // Unreachable: the loop condition keeps `version` inside the known steps. Kept
+            // as a compile-time guard for the day a step is added without its arm.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
         version += 1;
-        set_schema_version(conn, version)?;
+        set_schema_version(&tx, version)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -265,9 +289,10 @@ fn create_initial_schema(conn: &Connection) -> rusqlite::Result<()> {
 /// type or affinity: a rebuilt table declares the money columns `INTEGER`, so SQLite stores
 /// and returns whole numbers. Existing values are multiplied by 100 and rounded, which is
 /// exact for every amount the app could have written (it always rounded to cents itself).
+/// Runs inside the transaction opened by `migrate`, so the conversion and the version stamp
+/// that records it land together or not at all.
 fn upgrade_money_to_agorot(conn: &Connection) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(
+    conn.execute_batch(
         r#"
         CREATE TABLE profiles_v2 (
             id TEXT PRIMARY KEY,
@@ -385,8 +410,7 @@ fn upgrade_money_to_agorot(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_entries_project ON entries(project_id);
         CREATE INDEX IF NOT EXISTS idx_payments_paid_at ON payments(paid_at);
         "#,
-    )?;
-    tx.commit()
+    )
 }
 
 /// Version 3: how much of an entry the machine was asleep or the user was away.
@@ -1071,6 +1095,55 @@ mod tests {
             .query_row("SELECT value FROM settings WHERE key = 'currency'", [], |row| row.get(0))
             .expect("settings survive the rebuild");
         assert_eq!(currency, "ILS");
+    }
+
+    #[test]
+    fn a_step_that_fails_halfway_leaves_the_database_exactly_as_it_was() {
+        let conn = legacy_database();
+        // Something step 2 cannot get past. It rebuilds `projects` only after it has already
+        // rebuilt `profiles` and `clients`, so this failure lands in the middle of the step.
+        conn.execute_batch("CREATE TABLE projects_v2 (id TEXT)")
+            .expect("leftover");
+
+        assert!(migrate(&conn).is_err(), "the step cannot finish");
+
+        assert_eq!(
+            schema_version(&conn).unwrap(),
+            1,
+            "only the step that did finish is stamped"
+        );
+        // The tables converted before the failure are back to their original shape: `profiles`
+        // still has its REAL shekel column, which the converted table does not have at all.
+        let rate: f64 = conn
+            .query_row(
+                "SELECT hourly_rate FROM profiles WHERE id = 'p1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("profiles still holds its original rows");
+        assert_eq!(rate, 250.4, "a half-finished step must not keep its work");
+        let clients: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clients", [], |row| row.get(0))
+            .expect("clients");
+        assert_eq!(clients, 1, "and every row is still there");
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_refused_instead_of_written() {
+        let conn = test_connection();
+        set_schema_version(&conn, SCHEMA_VERSION + 1).expect("version");
+
+        let result = migrate(&conn);
+
+        assert!(
+            result.is_err(),
+            "an older build must not migrate a database it does not know"
+        );
+        assert_eq!(
+            schema_version(&conn).unwrap(),
+            SCHEMA_VERSION + 1,
+            "a refused database is left exactly as it was"
+        );
     }
 
     #[test]
