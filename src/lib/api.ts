@@ -12,6 +12,7 @@ import type {
   NotificationItem,
   Payment,
   PaymentInput,
+  PaymentSettlement,
   Profile,
   ProfileInput,
   Project,
@@ -57,7 +58,8 @@ export const api = {
     invoke<string>("export_report_csv", { from, to }),
 
   payments: () => invoke<Payment[]>("list_payments"),
-  savePayment: (payment: PaymentInput) => invoke<void>("save_payment", { payment }),
+  savePayment: (payment: PaymentInput) =>
+    invoke<PaymentSettlement>("save_payment", { payment }),
   deletePayment: (id: string) => invoke<void>("delete_payment", { id }),
 
   notifications: () => invoke<NotificationItem[]>("list_notifications"),

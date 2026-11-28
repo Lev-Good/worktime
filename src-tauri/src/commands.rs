@@ -1282,8 +1282,8 @@ pub fn list_payments(state: State<'_, AppState>) -> CmdResult<Vec<Payment>> {
 }
 
 #[tauri::command]
-pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: PaymentInput) -> CmdResult<()> {
-    {
+pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: PaymentInput) -> CmdResult<PaymentSettlement> {
+    let (settled, uncovered) = {
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         let id = payment
@@ -1299,10 +1299,13 @@ pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: Payment
             paid_at: &payment.paid_at,
             mark_entries_paid: payment.mark_entries_paid,
         };
-        db::save_payment(&conn, &profile, &id, &draft)?;
-    }
+        db::save_payment(&conn, &profile, &id, &draft)?
+    };
     broadcast(&app);
-    Ok(())
+    Ok(PaymentSettlement {
+        settled: db::to_shekels(settled),
+        uncovered: db::to_shekels(uncovered),
+    })
 }
 
 #[tauri::command]

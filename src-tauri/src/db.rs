@@ -739,12 +739,15 @@ pub struct PaymentDraft<'a> {
 /// small payment could wipe a whole month of debt. The amount is now spent on the oldest unpaid
 /// entries in the filter, and only entries it fully covers are marked, so "pending payment"
 /// stays the money that is really still owed.
+///
+/// Returns `(settled, uncovered)` in agorot: how much of the payment was applied to entries and
+/// how much was left over. Both are zero when the payment was not asked to settle entries.
 pub fn save_payment(
     conn: &Connection,
     profile_id: &str,
     payment_id: &str,
     draft: &PaymentDraft,
-) -> Result<(), String> {
+) -> Result<(i64, i64), String> {
     let amount_agorot = to_agorot(draft.amount);
     if amount_agorot <= 0 {
         return Err("יש להזין סכום חיובי".into());
@@ -804,9 +807,10 @@ pub fn save_payment(
     .map_err(|e| e.to_string())?;
 
     if draft.mark_entries_paid {
-        settle_entries(conn, profile_id, payment_id, draft, amount_agorot)?;
+        let settled = settle_entries(conn, profile_id, payment_id, draft, amount_agorot)?;
+        return Ok((settled, amount_agorot - settled));
     }
-    Ok(())
+    Ok((0, 0))
 }
 
 /// Marks the oldest unpaid entries the amount covers as settled by `payment_id`.
@@ -815,13 +819,15 @@ pub fn save_payment(
 /// entries a payment settles are a contiguous oldest-first run rather than an arbitrary
 /// subset. A payment too small for the next entry settles nothing and stays a partial payment
 /// against it, which is exactly what the unpaid total should keep showing.
+///
+/// Returns the amount in agorot that was actually applied to entries.
 fn settle_entries(
     conn: &Connection,
     profile_id: &str,
     payment_id: &str,
     draft: &PaymentDraft,
     amount_agorot: i64,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, amount_agorot FROM entries
@@ -851,7 +857,7 @@ fn settle_entries(
         .map_err(|e| e.to_string())?;
         spent += amount;
     }
-    Ok(())
+    Ok(spent)
 }
 
 /// Deleting a payment also releases the entries it settled: a payment recorded by mistake must
@@ -1351,13 +1357,15 @@ mod tests {
         let conn = payment_fixture();
         let profile = active_profile_id(&conn);
 
-        save_payment(
+        let (settled, uncovered) = save_payment(
             &conn,
             &profile,
             "pay1",
             &payment_draft(Some("c1"), 130.0, true),
         )
         .expect("payment");
+        assert_eq!(settled, 12_000, "two entries of 60 were applied");
+        assert_eq!(uncovered, 1_000, "the remaining 10 has no open entry to cover");
 
         assert_eq!(paid_ids(&conn), vec!["e1", "e2"], "120 is covered, the third 60 is not");
         let linked: i64 = conn
@@ -1375,13 +1383,15 @@ mod tests {
         let conn = payment_fixture();
         let profile = active_profile_id(&conn);
 
-        save_payment(
+        let (settled, uncovered) = save_payment(
             &conn,
             &profile,
             "pay1",
             &payment_draft(Some("c1"), 180.0, true),
         )
         .expect("payment");
+        assert_eq!(settled, 18_000, "the whole payment was applied");
+        assert_eq!(uncovered, 0, "an exact payment leaves nothing over");
 
         assert_eq!(paid_ids(&conn), vec!["e1", "e2", "e3"]);
     }
@@ -1391,13 +1401,15 @@ mod tests {
         let conn = payment_fixture();
         let profile = active_profile_id(&conn);
 
-        save_payment(
+        let (settled, uncovered) = save_payment(
             &conn,
             &profile,
             "pay1",
             &payment_draft(Some("c1"), 50.0, true),
         )
         .expect("payment");
+        assert_eq!(settled, 0, "nothing could be closed with 50 against a 60 entry");
+        assert_eq!(uncovered, 5_000, "the whole payment stays open");
 
         assert!(
             paid_ids(&conn).is_empty(),

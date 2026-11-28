@@ -101,6 +101,15 @@ pub struct Payment {
     pub created_at: String,
 }
 
+/// How much of a payment was actually applied to entries, so the form can say what was left
+/// over instead of leaving the user to wonder why the debt did not drop by the whole amount.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentSettlement {
+    pub settled: f64,
+    pub uncovered: f64,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationItem {

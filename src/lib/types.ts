@@ -84,6 +84,11 @@ export type Payment = {
   createdAt: string;
 };
 
+export type PaymentSettlement = {
+  settled: number;
+  uncovered: number;
+};
+
 export type NotificationItem = {
   id: string;
   title: string;

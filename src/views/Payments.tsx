@@ -19,7 +19,7 @@ function methodLabel(value: string): string {
 }
 
 export default function Payments() {
-  const { currency, clients, projects, notify, reloadKey } = useApp();
+  const { currency, clients, projects, profiles, notify, reloadKey } = useApp();
   const [items, setItems] = useState<Payment[]>([]);
   const [draft, setDraft] = useState<PaymentInput | null>(null);
   const [saving, setSaving] = useState(false);
@@ -42,6 +42,9 @@ export default function Payments() {
     [clients]
   );
   const unpaidTotal = unpaidByClient.reduce((sum, client) => sum + client.unpaidAmount, 0);
+  // Payments are stored in the active profile's currency, so the form and its summary must use
+  // that one and not the machine-wide default, which can differ.
+  const activeCurrency = profiles.find((profile) => profile.isActive)?.currency || currency;
 
   const save = async () => {
     if (!draft) return;
@@ -51,9 +54,18 @@ export default function Payments() {
     }
     setSaving(true);
     try {
-      await api.savePayment({ ...draft, paidAt: normalizeDateTime(draft.paidAt) });
-      notify("התשלום נרשם");
+      const result = await api.savePayment({
+        ...draft,
+        paidAt: normalizeDateTime(draft.paidAt),
+      });
       setDraft(null);
+      // A payment can be larger than the open entries it manages to close. Say how much was
+      // left over instead of letting the open debt look unchanged for no explained reason.
+      notify(
+        result.uncovered > 0
+          ? `התשלום נרשם · ${fmtMoney(result.uncovered, activeCurrency)} ממנו לא כוסו ברשומות פתוחות`
+          : "התשלום נרשם"
+      );
       load();
     } catch (error) {
       notify(errorText(error), "error");
@@ -195,7 +207,7 @@ export default function Payments() {
       <Modal
         open={draft !== null}
         title="רישום תשלום"
-        subtitle="אפשר לסמן אוטומטית את כל השעות המחויבות של הלקוח או הפרויקט כשולמו."
+        subtitle="אפשר לסמן אוטומטית את השעות המחויבות שהסכום מכסה, מהוותיקה לחדשה."
         onClose={() => setDraft(null)}
         footer={
           <>
@@ -228,7 +240,7 @@ export default function Payments() {
                 onChange={(event) => setDraft({ ...draft, projectId: event.target.value || null })}
               />
             </Field>
-            <Field label={`סכום (${currency})`}>
+            <Field label={`סכום (${activeCurrency})`}>
               <Input
                 type="number"
                 min={0}
@@ -264,8 +276,8 @@ export default function Payments() {
               <Toggle
                 checked={draft.markEntriesPaid}
                 onChange={(value) => setDraft({ ...draft, markEntriesPaid: value })}
-                label="לסמן את השעות המחויבות כשולמו"
-                hint="מעדכן את כל הרשומות המתאימות של הלקוח/פרויקט שנבחרו"
+                label="לסמן כשולמו את השעות שהסכום מכסה"
+                hint="סוגר מהוותיקה לחדשה עד גובה הסכום; רשומה שהסכום אינו מכסה במלואה נשארת פתוחה"
               />
             </div>
           </div>
