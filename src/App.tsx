@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText, listen } from "./lib/api";
 import { AppContext, type View } from "./lib/store";
+import { applyTheme } from "./lib/theme";
 import type { Bootstrap, Client, NotificationItem, Project, TimerSnapshot } from "./lib/types";
 import { Icon, type IconName } from "./components/Icon";
 import { fmtClock } from "./lib/format";
@@ -99,17 +100,8 @@ export default function App() {
     return () => window.clearTimeout(handle);
   }, [toast]);
 
-  const theme = boot?.settings.theme ?? "dark";
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: light)");
-    const apply = () => {
-      const resolved = theme === "system" ? (media.matches ? "light" : "dark") : theme;
-      document.documentElement.dataset.theme = resolved;
-    };
-    apply();
-    media.addEventListener("change", apply);
-    return () => media.removeEventListener("change", apply);
-  }, [theme]);
+  const theme = boot?.settings.theme;
+  useEffect(() => applyTheme(theme), [theme]);
 
   const store = useMemo(
     () =>
@@ -181,6 +173,12 @@ export default function App() {
                   key={item.view}
                   type="button"
                   className={`nav-item ${view === item.view ? "is-active" : ""}`}
+                  aria-current={view === item.view ? "page" : undefined}
+                  aria-label={
+                    item.view === "notifications" && unread > 0
+                      ? `${item.label} (${unread} שלא נקראו)`
+                      : undefined
+                  }
                   onClick={() => setView(item.view)}
                 >
                   <Icon name={item.icon} size={17} />
@@ -258,6 +256,7 @@ export default function App() {
 
             <select
               className="input select"
+              aria-label="פרופיל פעיל"
               style={{ width: 150 }}
               value={store.activeProfileId}
               onChange={async (event) => {
@@ -291,7 +290,14 @@ export default function App() {
           </div>
         </div>
 
-        {toast && <div className={`toast ${toast.tone === "error" ? "is-error" : "is-ok"}`}>{toast.text}</div>}
+        {toast && (
+          <div
+            className={`toast ${toast.tone === "error" ? "is-error" : "is-ok"}`}
+            role={toast.tone === "error" ? "alert" : "status"}
+          >
+            {toast.text}
+          </div>
+        )}
       </div>
     </AppContext.Provider>
   );

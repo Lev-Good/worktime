@@ -1,4 +1,4 @@
-import { useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
+import { useEffect, useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from "react";
 import { Icon, type IconName } from "./Icon";
 
 export function Card({
@@ -52,6 +52,7 @@ export function Button({
     <button
       {...rest}
       disabled={rest.disabled || loading}
+      aria-busy={loading || undefined}
       className={`btn btn-${variant} btn-${size} ${className}`}
     >
       {loading ? <span className="spinner" /> : icon ? <Icon name={icon} size={size === "sm" ? 15 : 17} /> : null}
@@ -64,11 +65,13 @@ export function IconButton({
   icon,
   label,
   active,
+  type = "button",
   ...rest
 }: ButtonHTMLAttributes<HTMLButtonElement> & { icon: IconName; label: string; active?: boolean }) {
   return (
     <button
       {...rest}
+      type={type}
       aria-label={label}
       title={label}
       className={`icon-btn ${active ? "is-active" : ""} ${rest.className ?? ""}`}
@@ -187,6 +190,9 @@ export function Modal({
   footer?: ReactNode;
   wide?: boolean;
 }) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const restoreRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
     const handler = (event: KeyboardEvent) => {
@@ -196,10 +202,29 @@ export function Modal({
     return () => window.removeEventListener("keydown", handler);
   }, [open, onClose]);
 
+  // Move focus into the dialog on open and return it to the trigger on close.
+  // Keyed on `open` only: a changing onClose identity must not steal focus on every render.
+  useEffect(() => {
+    if (!open) return;
+    restoreRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => {
+      restoreRef.current?.focus();
+      restoreRef.current = null;
+    };
+  }, [open]);
+
   if (!open) return null;
   return (
     <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className={`modal ${wide ? "modal-wide" : ""}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`modal ${wide ? "modal-wide" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
         <header className="modal-head">
           <div>
             <h2>{title}</h2>
@@ -302,6 +327,7 @@ export function Segmented<T extends string>({
           key={option.value}
           type="button"
           className={option.value === value ? "is-active" : ""}
+          aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
         >
           {option.label}
@@ -329,7 +355,7 @@ export function ProgressRing({
   const clamped = Math.min(1, Math.max(0, progress));
   return (
     <div className="ring" style={{ width: size, height: size }}>
-      <svg width={size} height={size}>
+      <svg width={size} height={size} aria-hidden="true" focusable="false">
         <circle className="ring-track" cx={size / 2} cy={size / 2} r={radius} strokeWidth={stroke} />
         <circle
           className="ring-fill"

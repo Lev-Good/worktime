@@ -4,6 +4,7 @@ import { api, listen } from "./lib/api";
 import { Icon } from "./components/Icon";
 import { fmtClock, fmtMoney } from "./lib/format";
 import { settingBoolean, settingNumber } from "./lib/store";
+import { applyTheme } from "./lib/theme";
 import type { Project, Settings, TimerSnapshot } from "./lib/types";
 import "./styles.css";
 
@@ -37,6 +38,9 @@ function Floating() {
     })();
     return () => unlisteners.forEach((off) => off());
   }, [load]);
+
+  const theme = settings.theme;
+  useEffect(() => applyTheme(theme), [theme]);
 
   const running = timer?.running ?? false;
   const showSeconds = settingBoolean(settings, "floatingSeconds", true);
