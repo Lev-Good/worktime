@@ -10,4 +10,7 @@ mod db;
 #[path = "../../../src-tauri/src/backup.rs"]
 mod backup;
 
+#[cfg(test)]
+mod edge_cases;
+
 fn main() {}
