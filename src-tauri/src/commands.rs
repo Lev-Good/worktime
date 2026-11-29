@@ -372,6 +372,8 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
                 created_at: row.get(10)?,
                 total_seconds: 0,
                 unpaid_amount: 0.0,
+                // A client that was just saved has no queried entries behind it yet.
+                oldest_unpaid_at: None,
             })
         },
     )
