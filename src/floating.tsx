@@ -43,9 +43,24 @@ function Floating() {
   useEffect(() => applyTheme(theme), [theme]);
 
   const running = timer?.running ?? false;
+  const paused = timer?.paused ?? false;
   const showSeconds = settingBoolean(settings, "floatingSeconds", true);
   const compact = settingBoolean(settings, "floatingCompact", false);
   const opacity = settingNumber(settings, "floatingOpacity", 0.94);
+
+  const togglePause = async () => {
+    setBusy(true);
+    try {
+      if (paused) {
+        await api.resumeTimer();
+      } else {
+        await api.pauseTimer();
+      }
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const toggle = async () => {
     setBusy(true);
@@ -70,18 +85,32 @@ function Floating() {
         onClick={() => void api.showMain("dashboard")}
         title="פתיחת WorkTime"
       >
-        <div className={`floating-time ${running ? "is-running" : ""}`}>
+        <div className={`floating-time ${running && !paused ? "is-running" : ""}`}>
           {fmtClock(timer?.elapsedSec ?? 0, showSeconds)}
         </div>
         <div className="floating-meta">
-          {running
-            ? `${timer?.projectName ?? "ללא פרויקט"}${timer?.rate ? ` · ${fmtMoney(timer.rate)}/ש׳` : ""}`
-            : "לא פעיל · לחצו להתחלה"}
+          {paused
+            ? "מושהה · הזמן לא נספר"
+            : running
+              ? `${timer?.projectName ?? "ללא פרויקט"}${timer?.rate ? ` · ${fmtMoney(timer.rate)}/ש׳` : ""}`
+              : "לא פעיל · לחצו להתחלה"}
         </div>
       </div>
+      {running && (
+        <button
+          type="button"
+          className={`floating-btn ${paused ? "is-running" : ""}`}
+          onClick={() => void togglePause()}
+          disabled={busy}
+          aria-label={paused ? "המשך" : "הפסקה"}
+          title={paused ? "המשך מאותה נקודה" : "השהיה — הזמן לא ייספר"}
+        >
+          <Icon name={paused ? "play" : "clock"} size={13} />
+        </button>
+      )}
       <button
         type="button"
-        className={`floating-btn ${running ? "is-running" : ""}`}
+        className={`floating-btn ${running && !paused ? "is-running" : ""}`}
         onClick={() => void toggle()}
         disabled={busy}
         aria-label={running ? "עצור" : "התחל"}

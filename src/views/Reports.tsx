@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { settingNumber, useApp } from "../lib/store";
 import type { Report } from "../lib/types";
-import { Button, Card, Empty, Field, Input, Stat } from "../components/ui";
+import { Button, Card, Empty, Field, Input, Modal, Stat } from "../components/ui";
 import { BarChart } from "../components/ui";
 import { Icon } from "../components/Icon";
 import { fmtHM, fmtHours, fmtMoney, startOfMonthISO, startOfWeekISO, todayISO, toISODate } from "../lib/format";
 
 type Preset = "week" | "month" | "lastMonth" | "custom";
-type Group = "day" | "client" | "project";
+type Group = "day" | "client" | "project" | "tag";
 
 function lastMonthRange() {
   const now = new Date();
@@ -25,6 +25,7 @@ export default function Reports() {
   const [group, setGroup] = useState<Group>("day");
   const [report, setReport] = useState<Report | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [invoiceOpen, setInvoiceOpen] = useState(false);
 
   const range = useMemo(() => {
     if (preset === "week") return { from: startOfWeekISO(), to: todayISO() };
@@ -42,8 +43,20 @@ export default function Reports() {
 
   const dailyGoal = settingNumber(settings, "dailyGoalHours", 8) * 3600;
   const rows =
-    group === "day" ? report?.byDay ?? [] : group === "client" ? report?.byClient ?? [] : report?.byProject ?? [];
+    group === "day"
+      ? report?.byDay ?? []
+      : group === "client"
+        ? report?.byClient ?? []
+        : group === "tag"
+          ? report?.byTag ?? []
+          : report?.byProject ?? [];
   const maxSeconds = Math.max(1, ...rows.map((row) => row.seconds));
+
+  // Invoice details live in settings so the printed document does not depend on the screen.
+  const businessName = settings.businessName ?? "";
+  const vatRate = settingNumber(settings, "vatRate", 0);
+  const invoiceSubtotal = report?.totalEarnings ?? 0;
+  const invoiceVat = Math.round(invoiceSubtotal * vatRate) / 100;
 
   const exportCsv = async () => {
     setExporting(true);
@@ -67,6 +80,9 @@ export default function Reports() {
         <div className="page-actions">
           <Button variant="soft" icon="download" loading={exporting} onClick={() => void exportCsv()}>
             ייצוא CSV
+          </Button>
+          <Button variant="primary" icon="chart" onClick={() => setInvoiceOpen(true)}>
+            חשבונית / הדפסה
           </Button>
         </div>
       </div>
@@ -140,6 +156,7 @@ export default function Reports() {
                 { value: "day", label: "לפי יום" },
                 { value: "client", label: "לפי לקוח" },
                 { value: "project", label: "לפי פרויקט" },
+                { value: "tag", label: "לפי סוג עבודה" },
               ] as { value: Group; label: string }[]
             ).map((option) => (
               <button
@@ -170,7 +187,15 @@ export default function Reports() {
               <table className="table">
                 <thead>
                   <tr>
-                    <th>{group === "day" ? "תאריך" : group === "client" ? "לקוח" : "פרויקט"}</th>
+                    <th>
+                      {group === "day"
+                        ? "תאריך"
+                        : group === "client"
+                          ? "לקוח"
+                          : group === "tag"
+                            ? "סוג עבודה"
+                            : "פרויקט"}
+                    </th>
                     <th className="num">שעות</th>
                     <th className="num">סכום</th>
                     <th className="num">חלק מהזמן</th>
@@ -207,6 +232,84 @@ export default function Reports() {
           תמיכה מלאה בעברית ובאקסל.
         </span>
       </div>
+
+      <Modal
+        open={invoiceOpen}
+        title="חשבונית / דוח ללקוח"
+        subtitle="הדפסה או שמירה כ-PDF מתוך חלון ההדפסה של Windows"
+        onClose={() => setInvoiceOpen(false)}
+        footer={
+          <>
+            <Button variant="primary" icon="download" onClick={() => window.print()}>
+              הדפסה / שמירה כ-PDF
+            </Button>
+            <Button variant="ghost" onClick={() => setInvoiceOpen(false)}>
+              סגור
+            </Button>
+          </>
+        }
+      >
+        <div className="invoice-print">
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
+            <div className="stack" style={{ gap: 2 }}>
+              <strong style={{ fontSize: 18 }}>{businessName || "WorkTime"}</strong>
+              {settings.businessTaxId && <span className="small">ע.מ / ח.פ: {settings.businessTaxId}</span>}
+              {settings.businessAddress && <span className="small">{settings.businessAddress}</span>}
+              {settings.businessPhone && <span className="small">{settings.businessPhone}</span>}
+            </div>
+            <div className="stack" style={{ gap: 2, textAlign: "left" }}>
+              <strong>דוח שעות</strong>
+              <span className="small">
+                {range.from} — {range.to}
+              </span>
+            </div>
+          </div>
+
+          <div className="divider" />
+
+          <table className="table">
+            <thead>
+              <tr>
+                <th>פרויקט</th>
+                <th className="num">שעות</th>
+                <th className="num">סכום</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(report?.byProject ?? []).map((row) => (
+                <tr key={row.key || row.label}>
+                  <td>{row.label}</td>
+                  <td className="num">{fmtHM(row.seconds)}</td>
+                  <td className="num">{fmtMoney(row.earnings, currency)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div className="stack" style={{ gap: 4, marginTop: 12, alignItems: "flex-end" }}>
+            <span>
+              סה״כ שעות לחיוב: <strong>{fmtHM(report?.billableSeconds ?? 0)}</strong>
+            </span>
+            <span>
+              סכום לפני מע״מ: <strong>{fmtMoney(invoiceSubtotal, currency)}</strong>
+            </span>
+            {vatRate > 0 && (
+              <span>
+                מע״מ {vatRate}%: <strong>{fmtMoney(invoiceVat, currency)}</strong>
+              </span>
+            )}
+            <span style={{ fontSize: 16 }}>
+              לתשלום: <strong>{fmtMoney(invoiceSubtotal + invoiceVat, currency)}</strong>
+            </span>
+          </div>
+
+          {settings.invoiceNote && (
+            <p className="muted small" style={{ marginTop: 16 }}>
+              {settings.invoiceNote}
+            </p>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -23,6 +23,8 @@ export type Client = {
   createdAt: string;
   totalSeconds: number;
   unpaidAmount: number;
+  /** When the oldest unpaid billable entry of this client started. */
+  oldestUnpaidAt: string | null;
 };
 
 export type Project = {
@@ -55,6 +57,9 @@ export type Entry = {
   endedAt: string | null;
   durationSec: number;
   pausedSec: number;
+  /** Set while a manual pause is open; the clock is frozen but the entry is still running. */
+  pausedAt: string | null;
+  tag: string;
   rate: number;
   amount: number;
   billable: boolean;
@@ -89,6 +94,13 @@ export type PaymentSettlement = {
   uncovered: number;
 };
 
+export type ImportSummary = {
+  imported: number;
+  skipped: number;
+  clientsCreated: number;
+  projectsCreated: number;
+};
+
 export type NotificationItem = {
   id: string;
   title: string;
@@ -102,6 +114,7 @@ export type TimerSnapshot = {
   active: Entry | null;
   elapsedSec: number;
   running: boolean;
+  paused: boolean;
   projectName: string | null;
   clientName: string | null;
   description: string;
@@ -128,6 +141,7 @@ export type Report = {
   byDay: SummaryRow[];
   byClient: SummaryRow[];
   byProject: SummaryRow[];
+  byTag: SummaryRow[];
   entries: Entry[];
 };
 
@@ -211,6 +225,7 @@ export type EntryInput = {
   id?: string | null;
   projectId: string | null;
   description: string;
+  tag: string;
   startedAt: string;
   endedAt: string;
   billable: boolean;

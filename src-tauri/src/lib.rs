@@ -153,11 +153,37 @@ pub fn set_floating_visible(app: &AppHandle, visible: bool) -> Result<bool, Stri
     Ok(true)
 }
 
+/// Registers or removes the start/stop hotkey.
+///
+/// A shortcut another program already owns must never stop WorkTime from starting, so both
+/// calls ignore their result; the setting simply has no effect until the conflict is gone.
+/// It is applied from a short-lived thread because the plugin dispatches registration to the
+/// main thread and waits for it, which would deadlock if called from setup.
+pub fn apply_hotkey(app: &AppHandle, enabled: bool) {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+    let manager = app.global_shortcut();
+    let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
+    let _ = manager.unregister(shortcut);
+    if enabled {
+        let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
+        let _ = manager.register(shortcut);
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::open_main(app, None);
         }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        tray::toggle_timer(app);
+                    }
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -186,6 +212,19 @@ pub fn run() {
             if floating_enabled {
                 let _ = set_floating_visible(app.handle(), true);
             }
+
+            // Ctrl+Alt+Space starts or stops from any window, which is the point of a tray
+            // timer: switching tasks must not need a trip through the window.
+            let hotkey_enabled = {
+                let state = app.state::<AppState>();
+                let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::setting_bool(&conn, "globalHotkeyEnabled", true)
+            };
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                apply_hotkey(&handle, hotkey_enabled);
+            });
 
             let hidden = std::env::args().any(|arg| arg == "--hidden");
             if hidden {
@@ -247,11 +286,18 @@ pub fn run() {
             commands::list_entries,
             commands::start_timer,
             commands::stop_timer,
+            commands::pause_timer,
+            commands::resume_timer,
+            commands::continue_last_entry,
             commands::save_entry,
             commands::delete_entry,
             commands::set_entry_paid,
             commands::report,
             commands::export_report_csv,
+            commands::export_payments_csv,
+            commands::restore_backup,
+            commands::import_entries_csv,
+            commands::download_update,
             commands::list_payments,
             commands::save_payment,
             commands::delete_payment,

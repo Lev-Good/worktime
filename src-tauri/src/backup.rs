@@ -49,7 +49,7 @@ pub fn export_json(conn: &Connection) -> Result<String, String> {
             "profiles": dump(conn, "SELECT id, name, hourly_rate_agorot AS hourly_rate, currency, color, is_active, created_at FROM profiles")?,
             "clients": dump(conn, "SELECT id, profile_id, name, contact, email, phone, address, notes, hourly_rate_agorot AS hourly_rate, archived, created_at FROM clients")?,
             "projects": dump(conn, "SELECT id, profile_id, client_id, name, description, status, hourly_rate_agorot AS hourly_rate, budget_agorot AS budget, color, archived, created_at FROM projects")?,
-            "entries": dump(conn, "SELECT id, profile_id, project_id, client_id, description, started_at, ended_at, duration_sec, rate_agorot AS rate, amount_agorot AS amount, billable, paid, paused_sec, payment_id, created_at FROM entries")?,
+            "entries": dump(conn, "SELECT id, profile_id, project_id, client_id, description, started_at, ended_at, duration_sec, rate_agorot AS rate, amount_agorot AS amount, billable, paid, paused_sec, paused_at, tag, payment_id, created_at FROM entries")?,
             "payments": dump(conn, "SELECT id, profile_id, client_id, project_id, amount_agorot AS amount, currency, method, note, paid_at, created_at FROM payments")?,
             "notifications": dump(conn, "SELECT id, profile_id, title, body, kind, created_at, read FROM notifications")?,
             "settings": settings,
@@ -196,8 +196,8 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
 
     for row in array(&payload, "entries") {
         tx.execute(
-            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at, ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, paused_sec, payment_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at, ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, paused_sec, paused_at, tag, payment_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 text(row, "id"),
                 text(row, "profile_id"),
@@ -212,6 +212,8 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
                 integer(row, "billable"),
                 integer(row, "paid"),
                 integer(row, "paused_sec"),
+                optional_text(row, "paused_at"),
+                text(row, "tag"),
                 optional_text(row, "payment_id"),
                 text(row, "created_at")
             ],

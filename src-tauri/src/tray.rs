@@ -45,7 +45,11 @@ pub fn status_text(snapshot: &TimerSnapshot, show_timer: bool) -> String {
             .project_name
             .clone()
             .unwrap_or_else(|| "ללא פרויקט".to_string());
-        format!("⏱ {} · {}", hhmmss(snapshot.elapsed_sec), project)
+        if snapshot.paused {
+            format!("⏸ {} · מושהה · {}", hhmmss(snapshot.elapsed_sec), project)
+        } else {
+            format!("⏱ {} · {}", hhmmss(snapshot.elapsed_sec), project)
+        }
     } else {
         format!("⏱ {} · לא פעיל", hhmmss(0))
     }
@@ -136,6 +140,20 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         "toggle",
         toggle_label(snapshot.running),
         true,
+        None::<&str>,
+    )?;
+    let pause = MenuItem::with_id(
+        app,
+        "pause",
+        if snapshot.paused { "▶ המשך עבודה" } else { "⏸ הפסקה" },
+        snapshot.running,
+        None::<&str>,
+    )?;
+    let continue_last = MenuItem::with_id(
+        app,
+        "continue_last",
+        "המשך את הרשומה האחרונה",
+        !snapshot.running,
         None::<&str>,
     )?;
     let open = MenuItem::with_id(app, "open", "פתח את WorkTime", true, None::<&str>)?;
@@ -245,6 +263,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let items: Vec<&dyn IsMenuItem<Wry>> = vec![
         &status,
         &toggle,
+        &pause,
+        &continue_last,
         &open,
         &sep1,
         &projects_menu,
@@ -332,7 +352,7 @@ pub fn open_main(app: &AppHandle, view: Option<&str>) {
     }
 }
 
-fn toggle_timer(app: &AppHandle) {
+pub(crate) fn toggle_timer(app: &AppHandle) {
     let state = app.state::<AppState>();
     let running = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,6 +407,21 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 
     match id.as_str() {
         "toggle" => toggle_timer(app),
+        "pause" => {
+            let paused = {
+                let state = app.state::<AppState>();
+                let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::is_paused(&conn)
+            };
+            if paused {
+                let _ = commands::resume_timer(app.clone(), app.state::<AppState>());
+            } else {
+                let _ = commands::pause_timer(app.clone(), app.state::<AppState>());
+            }
+        }
+        "continue_last" => {
+            let _ = commands::continue_last_entry(app.clone(), app.state::<AppState>());
+        }
         "open" => open_main(app, None),
         "floating" => {
             let enabled = {

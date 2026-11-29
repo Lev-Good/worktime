@@ -13,3 +13,6 @@ Thumbs.db
 .env.local
 
 *.zip
+
+# Portable logic test crate build output
+tools/billing-tests/target/

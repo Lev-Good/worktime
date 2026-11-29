@@ -89,6 +89,103 @@ pub fn check(app: &AppHandle) {
                 ));
             }
         }
+        // A timer that has been running for hours is usually a forgotten one, and the auto
+        // close only kicks in at the configured limit. A warning leaves time to fix it.
+        if pending.is_none() {
+            let limit = db::setting_i64(&conn, "longTimerHours", 5);
+            let running_entry = conn
+                .query_row(
+                    "SELECT id, started_at, paused_at FROM entries
+                     WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .ok();
+            if let Some((entry_id, started_at, paused_at)) = running_entry {
+                let hours = db::parse_local(&started_at)
+                    .map(|start| (now.naive_local() - start).num_minutes() as f64 / 60.0)
+                    .unwrap_or(0.0);
+                if limit > 0 && paused_at.is_none() && hours >= limit as f64 {
+                    let key = format!("long:{entry_id}");
+                    let last = *notices.get(&key).unwrap_or(&0);
+                    if now_ts - last >= 6 * 3600 {
+                        notices.insert(key, now_ts);
+                        pending = Some((
+                            "הטיימר רץ כבר הרבה זמן".into(),
+                            format!(
+                                "הרשומה פתוחה כבר {:.1} שעות. אפשר לעצור אותה או להשהות אותה מהתפריט.",
+                                hours
+                            ),
+                            "warning",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Fixed-price projects lose money quietly once the budget is spent, so crossing 80%
+        // and 100% is worth a notice instead of a progress bar nobody watches.
+        if pending.is_none() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT p.id, p.name, p.budget_agorot,
+                        COALESCE((SELECT SUM(amount_agorot) FROM entries
+                                  WHERE project_id = p.id AND billable = 1),0)
+                 FROM projects p
+                 WHERE p.profile_id = ?1 AND p.budget_agorot > 0 AND p.archived = 0",
+            ) {
+                let rows: Vec<(String, String, i64, i64)> = stmt
+                    .query_map(params![profile], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default();
+                for (project_id, name, budget, spent) in rows {
+                    if budget <= 0 {
+                        continue;
+                    }
+                    let percent = spent as f64 / budget as f64;
+                    let threshold = if percent >= 1.0 {
+                        100
+                    } else if percent >= 0.8 {
+                        80
+                    } else {
+                        0
+                    };
+                    if threshold == 0 {
+                        continue;
+                    }
+                    let key = format!("budget:{project_id}:{threshold}");
+                    let last = *notices.get(&key).unwrap_or(&0);
+                    if now_ts - last < 12 * 3600 {
+                        continue;
+                    }
+                    notices.insert(key, now_ts);
+                    pending = Some((
+                        if threshold == 100 {
+                            "התקציב של הפרויקט נגמר"
+                        } else {
+                            "הפרויקט מתקרב לגבול התקציב"
+                        }
+                        .to_string(),
+                        format!(
+                            "{}: נוצלו {}% מהתקציב ({:.0} מתוך {:.0}).",
+                            name,
+                            (percent * 100.0).round() as i64,
+                            spent as f64 / 100.0,
+                            budget as f64 / 100.0
+                        ),
+                        "warning",
+                    ));
+                    break;
+                }
+            }
+        }
     }
 
     if let Some((title, body, kind)) = pending {

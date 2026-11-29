@@ -41,3 +41,24 @@ jobs:
 
       - name: Test billing logic
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+  logic:
+    name: Billing logic (no GTK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./tools/billing-tests -> target"
+
+      # The money logic lives in db.rs/backup.rs, which have no Tauri dependency, so these
+      # tests run on any OS instead of waiting for the Windows job.
+      - name: Run database, billing and backup tests
+        run: cargo test --manifest-path tools/billing-tests/Cargo.toml
+        working-directory: .

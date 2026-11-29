@@ -9,6 +9,7 @@ import type {
   DriveStatus,
   EntriesPage,
   EntryInput,
+  ImportSummary,
   NotificationItem,
   Payment,
   PaymentInput,
@@ -42,6 +43,7 @@ export const api = {
     to?: string;
     clientId?: string | null;
     projectId?: string | null;
+    tag?: string | null;
     search?: string | null;
     limit?: number;
     offset?: number;
@@ -49,6 +51,9 @@ export const api = {
   startTimer: (projectId: string | null, description = "") =>
     invoke<TimerSnapshot>("start_timer", { projectId, description }),
   stopTimer: () => invoke<TimerSnapshot>("stop_timer"),
+  pauseTimer: () => invoke<TimerSnapshot>("pause_timer"),
+  resumeTimer: () => invoke<TimerSnapshot>("resume_timer"),
+  continueLast: () => invoke<TimerSnapshot>("continue_last_entry"),
   saveEntry: (entry: EntryInput) => invoke<void>("save_entry", { entry }),
   deleteEntry: (id: string) => invoke<void>("delete_entry", { id }),
   setEntryPaid: (id: string, paid: boolean) => invoke<void>("set_entry_paid", { id, paid }),
@@ -56,6 +61,10 @@ export const api = {
   report: (from: string, to: string) => invoke<Report>("report", { from, to }),
   exportReport: (from: string, to: string) =>
     invoke<string>("export_report_csv", { from, to }),
+  exportPayments: (from: string, to: string) =>
+    invoke<string>("export_payments_csv", { from, to }),
+  restoreBackup: (json: string) => invoke<string>("restore_backup", { json }),
+  importEntries: (raw: string) => invoke<ImportSummary>("import_entries_csv", { raw }),
 
   payments: () => invoke<Payment[]>("list_payments"),
   savePayment: (payment: PaymentInput) =>
@@ -76,6 +85,7 @@ export const api = {
   timer: () => invoke<TimerSnapshot>("timer"),
 
   checkUpdates: (force = false) => invoke<UpdateInfo>("check_updates", { force }),
+  downloadUpdate: (url: string) => invoke<string>("download_update", { url }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   backupLocal: () => invoke<string>("backup_local"),
   showMain: (view?: string) => invoke<void>("show_main", { view: view ?? null }),

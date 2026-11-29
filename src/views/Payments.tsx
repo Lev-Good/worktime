@@ -3,6 +3,7 @@ import { api, errorText } from "../lib/api";
 import { useApp } from "../lib/store";
 import type { Payment, PaymentInput } from "../lib/types";
 import { Badge, Button, Card, Empty, Field, IconButton, Input, Modal, Select, Stat, Textarea, Toggle } from "../components/ui";
+import { Icon } from "../components/Icon";
 import { fmtDate, fmtHM, fmtMoney, nowInputDateTime, normalizeDateTime, todayISO } from "../lib/format";
 
 const METHODS = [
@@ -23,6 +24,8 @@ export default function Payments() {
   const [items, setItems] = useState<Payment[]>([]);
   const [draft, setDraft] = useState<PaymentInput | null>(null);
   const [saving, setSaving] = useState(false);
+  // A deleted payment can be re-recorded, which also re-settles the hours it had covered.
+  const [deleted, setDeleted] = useState<Payment | null>(null);
 
   const load = () => {
     api
@@ -42,6 +45,26 @@ export default function Payments() {
     [clients]
   );
   const unpaidTotal = unpaidByClient.reduce((sum, client) => sum + client.unpaidAmount, 0);
+
+  const daysOpen = (value: string | null) => {
+    if (!value) return 0;
+    const started = new Date(`${value.slice(0, 10)}T00:00:00`);
+    if (Number.isNaN(started.getTime())) return 0;
+    return Math.max(0, Math.floor((Date.now() - started.getTime()) / 86_400_000));
+  };
+  // Ageing is per client: the debt is as old as its oldest unpaid entry, which is the number
+  // that decides whether it is worth chasing now.
+  const aging = useMemo(() => {
+    const buckets = { recent: 0, mid: 0, old: 0 };
+    for (const client of unpaidByClient) {
+      const days = daysOpen(client.oldestUnpaidAt);
+      if (days > 60) buckets.old += client.unpaidAmount;
+      else if (days > 30) buckets.mid += client.unpaidAmount;
+      else buckets.recent += client.unpaidAmount;
+    }
+    return buckets;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unpaidByClient]);
   // Payments are stored in the active profile's currency, so the form and its summary must use
   // that one and not the machine-wide default, which can differ.
   const activeCurrency = profiles.find((profile) => profile.isActive)?.currency || currency;
@@ -75,11 +98,41 @@ export default function Payments() {
   };
 
   const remove = async (payment: Payment) => {
-    if (!window.confirm("למחוק את רשומת התשלום?")) return;
+    if (!window.confirm("למחוק את רשומת התשלום? השעות שהוא סגר יחזרו להיות פתוחות.")) return;
     try {
       await api.deletePayment(payment.id);
+      setDeleted(payment);
       notify("התשלום נמחק");
       load();
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
+  const undoDelete = async () => {
+    if (!deleted) return;
+    try {
+      await api.savePayment({
+        clientId: deleted.clientId,
+        projectId: deleted.projectId,
+        amount: deleted.amount,
+        method: deleted.method,
+        note: deleted.note,
+        paidAt: deleted.paidAt,
+        markEntriesPaid: true,
+      });
+      setDeleted(null);
+      notify("התשלום שוחזר");
+      load();
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
+  const exportLedger = async () => {
+    try {
+      const path = await api.exportPayments("2000-01-01", todayISO());
+      notify(`ספר התשלומים נשמר: ${path}`);
     } catch (error) {
       notify(errorText(error), "error");
     }
@@ -105,11 +158,29 @@ export default function Payments() {
           <p className="page-sub">מעקב אחרי הכנסות, סגירת חיובים פתוחים והיסטוריית תשלומים</p>
         </div>
         <div className="page-actions">
+          <Button variant="soft" icon="download" onClick={() => void exportLedger()}>
+            ייצוא תשלומים
+          </Button>
           <Button variant="primary" icon="plus" onClick={() => openNew()}>
             רישום תשלום
           </Button>
         </div>
       </div>
+
+      {deleted && (
+        <div className="note">
+          <Icon name="info" size={16} />
+          <span>
+            נמחק תשלום של {fmtMoney(deleted.amount, deleted.currency)}. השעות שנסתרו חזרו לפתוחות.
+          </span>
+          <Button size="sm" variant="soft" onClick={() => void undoDelete()}>
+            בטל מחיקה
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setDeleted(null)}>
+            סגור
+          </Button>
+        </div>
+      )}
 
       <div className="grid grid-3">
         <Stat label="סה״כ התקבל" value={fmtMoney(total, currency)} sub={`${items.length} תשלומים`} tone="ok" />
@@ -176,7 +247,14 @@ export default function Payments() {
           )}
         </Card>
 
-        <Card title="חובות פתוחים" subtitle="לפי לקוח, לפי שעות שטרם שולמו">
+        <Card title="חובות פתוחים" subtitle="לפי לקוח ולפי גיל החוב">
+          {unpaidByClient.length > 0 && (
+            <div className="row" style={{ flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+              <Badge tone="neutral">עד 30 יום · {fmtMoney(aging.recent, activeCurrency)}</Badge>
+              <Badge tone="warn">31–60 יום · {fmtMoney(aging.mid, activeCurrency)}</Badge>
+              <Badge tone="danger">מעל 60 יום · {fmtMoney(aging.old, activeCurrency)}</Badge>
+            </div>
+          )}
           {unpaidByClient.length === 0 ? (
             <Empty icon="check" title="אין חובות פתוחים" hint="כל השעות המחויבות סומנו כשולמו." />
           ) : (
@@ -189,6 +267,12 @@ export default function Payments() {
                   <div className="list-main">
                     <strong>{client.name}</strong>
                     <span>{fmtHM(client.totalSeconds)} שעות מתועדות</span>
+                    {client.oldestUnpaidAt && (
+                      <span>
+                        הוותיק ביותר מלפני {daysOpen(client.oldestUnpaidAt)} ימים ·{" "}
+                        {fmtDate(client.oldestUnpaidAt)}
+                      </span>
+                    )}
                   </div>
                   <div className="list-meta">
                     <strong>{fmtMoney(client.unpaidAmount, currency)}</strong>

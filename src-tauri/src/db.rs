@@ -6,7 +6,7 @@ use std::path::Path;
 /// The schema version this build writes. Every database — brand new or years old — reaches
 /// it by running the same steps, so a fresh install and an upgrade end up identical and the
 /// upgrade path is exercised by every test run.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Minutes without keyboard or mouse input after which a running timer stops charging,
 /// until the user is back. `0` turns the idle pause off.
@@ -43,6 +43,19 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("lastUpdateCheck", ""),
     ("billableDefault", "true"),
     ("firstRun", "true"),
+    // A global shortcut makes the timer reachable from any window, which is the whole point
+    // of a tray app. `true` here means "registered at startup", not "remembered enabled".
+    ("globalHotkeyEnabled", "true"),
+    // Warn once when a timer has been running this many hours with nobody stopping it.
+    ("longTimerHours", "5"),
+    // Invoice details. Empty means the printed invoice simply omits the line.
+    ("businessName", ""),
+    ("businessTaxId", ""),
+    ("businessAddress", ""),
+    ("businessPhone", ""),
+    ("invoiceNote", ""),
+    ("vatRate", "0"),
+    ("workTypes", "פיתוח,פגישות,אדמין,תמיכה"),
 ];
 
 pub fn now_str() -> String {
@@ -159,6 +172,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             2 => add_paused_seconds(conn)?,
             3 => add_notification_profiles(conn)?,
             4 => add_entry_payment_link(conn)?,
+            5 => add_entry_work_type_and_pause(conn)?,
             // A version this build does not know cannot be migrated forward safely.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
@@ -430,6 +444,24 @@ fn add_entry_payment_link(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Version 6: a free-form work type (tag) per entry, and the moment a manual pause began.
+///
+/// `paused_sec` already existed for machine-idle time. `paused_at` is what makes a pause
+/// look like a running-but-frozen timer instead of a stopped one, and it keeps the frozen
+/// duration honest when the pause is resumed or the entry is stopped.
+fn add_entry_work_type_and_pause(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "ALTER TABLE entries ADD COLUMN tag TEXT NOT NULL DEFAULT ''",
+        [],
+    )?;
+    conn.execute("ALTER TABLE entries ADD COLUMN paused_at TEXT", [])?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_entries_tag ON entries(profile_id, tag)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn seed(conn: &Connection) -> rusqlite::Result<()> {
     for (key, value) in DEFAULT_SETTINGS {
         conn.execute(
@@ -544,9 +576,9 @@ pub fn active_profile_id(conn: &Connection) -> String {
 /// Recomputes the duration of the running entry so every aggregate query stays
 /// a plain SUM over stored columns.
 pub fn sync_active_entry(conn: &Connection) {
-    let active: Option<(String, i64, String, i64)> = conn
+    let active: Option<(String, i64, String, i64, Option<String>)> = conn
         .query_row(
-            "SELECT id, rate_agorot, started_at, paused_sec FROM entries
+            "SELECT id, rate_agorot, started_at, paused_sec, paused_at FROM entries
              WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
             [],
             |row| {
@@ -555,6 +587,7 @@ pub fn sync_active_entry(conn: &Connection) {
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -562,7 +595,12 @@ pub fn sync_active_entry(conn: &Connection) {
         .ok()
         .flatten();
 
-    if let Some((id, rate_agorot, started_at, paused)) = active {
+    if let Some((id, rate_agorot, started_at, paused, paused_at)) = active {
+        // A manual pause freezes the clock where it stopped; the resume adds the whole gap
+        // to `paused_sec`, so nothing is charged for it.
+        if paused_at.is_some() {
+            return;
+        }
         let elapsed = parse_local(&started_at)
             .map(|start| (Local::now().naive_local() - start).num_seconds().max(0))
             .unwrap_or(0);
@@ -589,7 +627,7 @@ pub fn pause_active_entry(conn: &Connection, seconds: i64) -> Option<i64> {
     }
     let active: Option<(String, i64)> = conn
         .query_row(
-            "SELECT id, paused_sec FROM entries WHERE ended_at IS NULL
+            "SELECT id, paused_sec FROM entries WHERE ended_at IS NULL AND paused_at IS NULL
              ORDER BY started_at DESC LIMIT 1",
             [],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
@@ -608,15 +646,87 @@ pub fn pause_active_entry(conn: &Connection, seconds: i64) -> Option<i64> {
     Some(paused)
 }
 
+/// Freezes the running timer where it is — lunch, a phone call — without closing the entry.
+/// Returns the seconds it had worked when it was frozen, or `None` when no timer is running
+/// or it is already paused.
+pub fn manual_pause(conn: &Connection) -> Option<i64> {
+    sync_active_entry(conn);
+    let active: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT id, duration_sec FROM entries
+             WHERE ended_at IS NULL AND paused_at IS NULL
+             ORDER BY started_at DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let (id, worked) = active?;
+    conn.execute(
+        "UPDATE entries SET paused_at = ?1 WHERE id = ?2",
+        params![now_str(), id],
+    )
+    .ok()?;
+    Some(worked)
+}
+
+/// Ends a manual pause. The whole pause is added to `paused_sec`, so the resumed timer
+/// continues from the same worked duration it was frozen at.
+pub fn manual_resume(conn: &Connection) -> Option<i64> {
+    let active: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT id, paused_at, paused_sec FROM entries
+             WHERE ended_at IS NULL AND paused_at IS NOT NULL
+             ORDER BY started_at DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let (id, paused_at, paused) = active?;
+    let extra = parse_local(&paused_at)
+        .map(|at| (Local::now().naive_local() - at).num_seconds().max(0))
+        .unwrap_or(0);
+    let paused = paused + extra;
+    conn.execute(
+        "UPDATE entries SET paused_sec = ?1, paused_at = NULL WHERE id = ?2",
+        params![paused, id],
+    )
+    .ok()?;
+    sync_active_entry(conn);
+    Some(paused)
+}
+
+/// Whether the running timer is currently frozen by a manual pause.
+pub fn is_paused(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM entries WHERE ended_at IS NULL AND paused_at IS NOT NULL",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
 /// Closes an entry that has been running longer than the configured limit.
 pub fn auto_close_stale(conn: &Connection) {
     let limit = setting_i64(conn, "autoStopHours", 12);
     if limit <= 0 {
         return;
     }
-    let stale: Option<(String, String, i64, String, i64)> = conn
+    let stale: Option<(String, String, i64, String, i64, Option<String>)> = conn
         .query_row(
-            "SELECT id, started_at, rate_agorot, profile_id, paused_sec FROM entries
+            "SELECT id, started_at, rate_agorot, profile_id, paused_sec, paused_at FROM entries
              WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
             [],
             |row| {
@@ -626,6 +736,7 @@ pub fn auto_close_stale(conn: &Connection) {
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
@@ -633,13 +744,19 @@ pub fn auto_close_stale(conn: &Connection) {
         .ok()
         .flatten();
 
-    if let Some((id, started_at, rate_agorot, profile_id, paused)) = stale {
+    if let Some((id, started_at, rate_agorot, profile_id, paused, paused_at)) = stale {
         if let Some(start) = parse_local(&started_at) {
             let elapsed = (Local::now().naive_local() - start).num_seconds();
             if elapsed > limit * 3600 {
                 let end = start + Duration::seconds(limit * 3600);
-                // The limit is wall clock, so suspended time inside it is not charged.
-                let seconds = worked_seconds(limit * 3600, paused);
+                // The limit is wall clock, so suspended time inside it is not charged — and a
+                // pause that is still open at that moment counts as unpaused time too.
+                let open_pause = paused_at
+                    .as_deref()
+                    .and_then(parse_local)
+                    .map(|at| (Local::now().naive_local() - at).num_seconds().max(0))
+                    .unwrap_or(0);
+                let seconds = worked_seconds(limit * 3600, paused + open_pause);
                 let amount = amount_agorot(seconds, rate_agorot);
                 let _ = conn.execute(
                     "UPDATE entries SET ended_at = ?1, duration_sec = ?2, amount_agorot = ?3 WHERE id = ?4",
@@ -974,6 +1091,278 @@ pub fn insert_test_running_entry(
         params![id, profile_id, started_at, rate_agorot],
     )
     .expect("insert entry");
+}
+
+/// What a CSV import actually did, so the settings screen can report it instead of a bare
+/// "done" that hides skipped rows.
+pub struct ImportReport {
+    pub imported: i64,
+    pub skipped: i64,
+    pub clients_created: i64,
+    pub projects_created: i64,
+}
+
+/// Splits one CSV line, honouring quoted fields and doubled quotes inside them, so a project
+/// called `אתר, גרסה 2` survives a round trip through Excel.
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted => {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            }
+            '"' => quoted = true,
+            ',' if !quoted => fields.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+fn csv_date(raw: &str) -> Option<chrono::NaiveDate> {
+    let raw = raw.trim();
+    ["%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y"]
+        .iter()
+        .find_map(|format| chrono::NaiveDate::parse_from_str(raw, format).ok())
+}
+
+fn csv_time(raw: &str) -> Option<chrono::NaiveTime> {
+    let raw = raw.trim();
+    ["%H:%M:%S", "%H:%M"]
+        .iter()
+        .find_map(|format| chrono::NaiveTime::parse_from_str(raw, format).ok())
+}
+
+/// A duration cell may be `HH:MM:SS` (Toggl) or decimal hours (a hand-made sheet).
+fn csv_duration(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains(':') {
+        let mut parts = raw.split(':').rev();
+        let seconds: i64 = parts.next()?.trim().parse().ok()?;
+        let minutes: i64 = parts
+            .next()
+            .map(|part| part.trim().parse().unwrap_or(0))
+            .unwrap_or(0);
+        let hours: i64 = parts
+            .next()
+            .map(|part| part.trim().parse().unwrap_or(0))
+            .unwrap_or(0);
+        return Some(hours * 3600 + minutes * 60 + seconds);
+    }
+    let hours: f64 = raw.replace(',', ".").parse().ok()?;
+    if !hours.is_finite() || hours <= 0.0 {
+        return None;
+    }
+    Some((hours * 3600.0).round() as i64)
+}
+
+/// The client named in the import, created if this profile does not have it yet.
+/// Returns its id and whether it was created.
+fn ensure_client(conn: &Connection, profile: &str, name: &str) -> (String, bool) {
+    if let Ok(id) = conn.query_row(
+        "SELECT id FROM clients WHERE profile_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+        params![profile, name],
+        |row| row.get::<_, String>(0),
+    ) {
+        return (id, false);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let _ = conn.execute(
+        "INSERT INTO clients (id, profile_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, profile, name, now_str()],
+    );
+    (id, true)
+}
+
+/// The project named in the import, created (and linked to the client) when missing.
+fn ensure_project(
+    conn: &Connection,
+    profile: &str,
+    name: &str,
+    client_id: Option<&str>,
+) -> (String, bool) {
+    if let Ok(id) = conn.query_row(
+        "SELECT id FROM projects WHERE profile_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+        params![profile, name],
+        |row| row.get::<_, String>(0),
+    ) {
+        return (id, false);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let _ = conn.execute(
+        "INSERT INTO projects (id, profile_id, client_id, name, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, profile, client_id, name, now_str()],
+    );
+    (id, true)
+}
+
+/// Imports entries from a CSV exported elsewhere (Toggl, Clockify, a hand-made sheet).
+///
+/// The header row is matched by name, so English and Hebrew exports both work, and a row
+/// that cannot be understood is counted and skipped instead of aborting the file. Clients
+/// and projects named in the file are created when missing, because an import that leaves
+/// every entry unassigned is not worth the effort. Overlapping rows are skipped, so a file
+/// imported twice does not double-bill the same minutes.
+pub fn import_entries_csv(
+    conn: &mut Connection,
+    profile_id: &str,
+    raw: &str,
+) -> Result<ImportReport, String> {
+    let mut lines = raw.lines().filter(|line| !line.trim().is_empty());
+    let header_line = lines.next().ok_or("הקובץ ריק")?;
+    let header: Vec<String> = csv_fields(header_line.trim_start_matches('\u{feff}'))
+        .iter()
+        .map(|name| name.trim().to_lowercase())
+        .collect();
+    let column = |names: &[&str]| header.iter().position(|name| names.contains(&name.as_str()));
+
+    let date_col = column(&["date", "start date", "תאריך"]).ok_or("לא נמצאה עמודת תאריך")?;
+    let start_col = column(&["start", "start time", "started", "התחלה", "שעת התחלה"]);
+    let end_col = column(&["end", "end time", "ended", "סיום", "שעת סיום"]);
+    let duration_col = column(&["duration", "hours", "משך", "שעות"]);
+    if start_col.is_none() && duration_col.is_none() {
+        return Err("לא נמצאה עמודת התחלה או משך".into());
+    }
+    let project_col = column(&["project", "פרויקט"]);
+    let client_col = column(&["client", "לקוח"]);
+    let description_col = column(&["description", "task", "תיאור", "משימה"]);
+    let billable_col = column(&["billable", "לחיוב"]);
+    let tag_col = column(&["tags", "tag", "תגית", "סוג עבודה"]);
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut report = ImportReport {
+        imported: 0,
+        skipped: 0,
+        clients_created: 0,
+        projects_created: 0,
+    };
+
+    for line in lines {
+        let fields = csv_fields(line);
+        let cell = |index: Option<usize>| {
+            index
+                .and_then(|index| fields.get(index))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let date = match csv_date(&cell(Some(date_col))) {
+            Some(date) => date,
+            None => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        let start = csv_time(&cell(start_col))
+            .unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default());
+        let began = date.and_time(start);
+        let ended = match (csv_time(&cell(end_col)), csv_duration(&cell(duration_col))) {
+            (Some(end), _) => date.and_time(end),
+            (None, Some(seconds)) => began + Duration::seconds(seconds.max(60)),
+            _ => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        let seconds = (ended - began).num_seconds();
+        if seconds <= 0 {
+            report.skipped += 1;
+            continue;
+        }
+        let started_at = began.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let ended_at = ended.format("%Y-%m-%dT%H:%M:%S").to_string();
+        if overlapping_entries(&tx, profile_id, None, &started_at, &ended_at) > 0 {
+            report.skipped += 1;
+            continue;
+        }
+
+        let client_name = cell(client_col);
+        let (client_id, client_created) = if client_name.is_empty() {
+            (String::new(), false)
+        } else {
+            ensure_client(&tx, profile_id, &client_name)
+        };
+        if client_created {
+            report.clients_created += 1;
+        }
+
+        let project_name = cell(project_col);
+        let project_id = if project_name.is_empty() {
+            None
+        } else {
+            let (id, created) = ensure_project(
+                &tx,
+                profile_id,
+                &project_name,
+                if client_id.is_empty() {
+                    None
+                } else {
+                    Some(client_id.as_str())
+                },
+            );
+            if created {
+                report.projects_created += 1;
+            }
+            Some(id)
+        };
+
+        let billable = matches!(
+            cell(billable_col).to_lowercase().as_str(),
+            "" | "yes" | "true" | "1" | "כן"
+        );
+        let rate = resolve_rate_agorot(
+            &tx,
+            project_id.as_deref(),
+            if client_id.is_empty() {
+                None
+            } else {
+                Some(client_id.as_str())
+            },
+            profile_id,
+        );
+        let amount = amount_agorot(seconds, rate);
+        tx.execute(
+            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
+                ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?6)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                profile_id,
+                project_id,
+                if client_id.is_empty() {
+                    None
+                } else {
+                    Some(client_id.clone())
+                },
+                cell(description_col),
+                started_at,
+                ended_at,
+                seconds,
+                rate,
+                amount,
+                billable as i64,
+                cell(tag_col)
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        report.imported += 1;
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1688,5 +2077,130 @@ mod tests {
             .expect("values");
         assert_eq!(before, after, "amounts are never multiplied by 100 twice");
         assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+}
+
+#[cfg(test)]
+mod v6_tests {
+    use super::*;
+
+    fn running_values(conn: &Connection) -> (i64, Option<String>) {
+        conn.query_row(
+            "SELECT paused_sec, paused_at FROM entries WHERE id = 'e1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("running row")
+    }
+
+    fn duration(conn: &Connection) -> i64 {
+        conn.query_row("SELECT duration_sec FROM entries WHERE id = 'e1'", [], |row| {
+            row.get(0)
+        })
+        .expect("duration")
+    }
+
+    #[test]
+    fn a_manual_pause_freezes_the_clock_and_the_resume_does_not_charge_it() {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        insert_test_running_entry(&conn, "e1", &profile, 3_600, 10_000);
+
+        assert_eq!(manual_pause(&conn), Some(3_600), "pause reports the frozen time");
+        assert!(is_paused(&conn));
+        let (frozen_work, paused_at) = running_values(&conn);
+        assert_eq!(frozen_work, 0, "nothing has been paused yet besides this one");
+        assert!(paused_at.is_some(), "the open pause is recorded on the row");
+
+        // While frozen the clock must not move, no matter how often the ticker syncs.
+        sync_active_entry(&conn);
+        assert_eq!(duration(&conn), 3_600, "a paused timer stands still");
+
+        assert!(manual_resume(&conn).is_some());
+        assert!(!is_paused(&conn));
+        let (paused, paused_at) = running_values(&conn);
+        assert_eq!(paused, 0, "a pause of no seconds costs no seconds");
+        assert!(paused_at.is_none(), "the pause is closed");
+        assert!(
+            (3_600..=3_602).contains(&duration(&conn)),
+            "resuming continues from the frozen time instead of counting the pause"
+        );
+    }
+
+    #[test]
+    fn pausing_nothing_and_resuming_nothing_are_harmless() {
+        let conn = test_connection();
+        assert_eq!(manual_pause(&conn), None);
+        assert_eq!(manual_resume(&conn), None);
+        assert!(!is_paused(&conn));
+    }
+
+    #[test]
+    fn the_upgrade_adds_a_tag_and_a_pause_moment_to_entries() {
+        let conn = test_connection();
+        let mut columns: Vec<String> = Vec::new();
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('entries')").expect("pragma");
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            columns = rows.flatten().collect();
+        }
+        assert!(columns.contains(&"tag".to_string()));
+        assert!(columns.contains(&"paused_at".to_string()));
+    }
+
+    #[test]
+    fn csv_import_creates_clients_projects_and_prices_rows() {
+        let mut conn = test_connection();
+        let profile = active_profile_id(&conn);
+        conn.execute(
+            "UPDATE profiles SET hourly_rate_agorot = 20000 WHERE id = ?1",
+            params![profile],
+        )
+        .expect("rate");
+        let raw = "\u{feff}Project,Client,Description,Start date,Start time,End time,Duration,Billable,Tags\n\
+                   אתר,לקוח א,עיצוב,2026-11-02,09:00,10:30,01:30:00,yes,פיתוח\n\
+                   ,,רשומה בלי תאריך,not-a-date,09:00,10:00,01:00:00,yes,\n";
+
+        let report = import_entries_csv(&mut conn, &profile, raw).expect("import");
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped, 1, "an unreadable row is counted, not fatal");
+        assert_eq!(report.clients_created, 1);
+        assert_eq!(report.projects_created, 1);
+
+        let (seconds, amount, tag, billable): (i64, i64, String, i64) = conn
+            .query_row(
+                "SELECT duration_sec, amount_agorot, tag, billable FROM entries WHERE profile_id = ?1",
+                params![profile],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("entry");
+        assert_eq!(seconds, 5_400);
+        assert_eq!(amount, 30_000, "1.5 hours at 200");
+        assert_eq!(tag, "פיתוח");
+        assert_eq!(billable, 1);
+
+        let linked: String = conn
+            .query_row(
+                "SELECT c.name FROM projects p JOIN clients c ON c.id = p.client_id WHERE p.name = 'אתר'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("project client");
+        assert_eq!(linked, "לקוח א");
+    }
+
+    #[test]
+    fn csv_import_skips_rows_that_overlap_what_is_already_there() {
+        let mut conn = test_connection();
+        let profile = active_profile_id(&conn);
+        let raw = "Date,Start,End,Description\n2026-11-02,09:00,10:00,עבודה\n";
+        assert_eq!(import_entries_csv(&mut conn, &profile, raw).expect("first").imported, 1);
+
+        let again = import_entries_csv(&mut conn, &profile, raw).expect("second");
+        assert_eq!(again.imported, 0, "importing the same file twice adds nothing");
+        assert_eq!(again.skipped, 1);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 1);
     }
 }

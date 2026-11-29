@@ -82,6 +82,35 @@ export default function Dashboard() {
     }
   };
 
+  const togglePause = async () => {
+    setBusy(true);
+    try {
+      if (timer.paused) {
+        await api.resumeTimer();
+        notify("חזרתם לעבודה — הטיימר ממשיך מאותה נקודה");
+      } else {
+        await api.pauseTimer();
+        notify("הטיימר הושהה; זמן ההפסקה לא ייחשב לחיוב");
+      }
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const continueLast = async () => {
+    setBusy(true);
+    try {
+      await api.continueLast();
+      notify("המשך מהרשומה האחרונה");
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="page">
       <div className="grid grid-4">
@@ -114,8 +143,18 @@ export default function Dashboard() {
         <Card
           className="card-hero"
           title="הטיימר שלי"
-          subtitle={timer.running ? "העבודה נמדדת בזמן אמת" : "בחרו פרויקט והתחילו לעבוד"}
-          actions={<Badge tone={timer.running ? "ok" : "neutral"}>{timer.running ? "פעיל" : "ממוכן"}</Badge>}
+          subtitle={
+            timer.paused
+              ? "הטיימר מושהה — הזמן הזה אינו נספר"
+              : timer.running
+                ? "העבודה נמדדת בזמן אמת"
+                : "בחרו פרויקט והתחילו לעבוד"
+          }
+          actions={
+            <Badge tone={timer.paused ? "warn" : timer.running ? "ok" : "neutral"}>
+              {timer.paused ? "מושהה" : timer.running ? "פעיל" : "ממוכן"}
+            </Badge>
+          }
         >
           <div className="timer-display">
             <div className={`timer-clock ${timer.running ? "is-running" : ""}`}>
@@ -142,6 +181,11 @@ export default function Dashboard() {
             >
               {timer.running ? "עצור וסכם" : "התחל עבודה"}
             </Button>
+            {timer.running && (
+              <Button variant="soft" size="lg" icon="clock" loading={busy} onClick={() => void togglePause()}>
+                {timer.paused ? "המשך" : "הפסקה"}
+              </Button>
+            )}
           </div>
 
           {!timer.running && (
@@ -175,6 +219,14 @@ export default function Dashboard() {
                   onKeyDown={(event) => event.key === "Enter" && void start()}
                 />
               </label>
+            </div>
+          )}
+
+          {!timer.running && (
+            <div className="row" style={{ marginTop: 10 }}>
+              <Button variant="ghost" size="sm" icon="clock" loading={busy} onClick={() => void continueLast()}>
+                המשך את הרשומה האחרונה
+              </Button>
             </div>
           )}
 

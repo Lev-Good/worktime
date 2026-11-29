@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { settingBoolean, settingNumber, settingString, useApp } from "../lib/store";
 import type { DriveStatus, Settings, UpdateInfo } from "../lib/types";
@@ -51,6 +51,11 @@ export default function SettingsView() {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [repo, setRepo] = useState(settingString(settings, "updateRepo", "Lev-Good/worktime"));
+  const [restoring, setRestoring] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [installing, setInstalling] = useState<string | null>(null);
+  const restoreInput = useRef<HTMLInputElement>(null);
+  const csvInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setLocal(settings);
@@ -137,6 +142,62 @@ export default function SettingsView() {
       notify(`גיבוי מקומי נשמר: ${path}`);
     } catch (error) {
       notify(errorText(error), "error");
+    }
+  };
+
+  const readText = (file: File) =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(reader.error ?? new Error("קריאת הקובץ נכשלה"));
+      reader.readAsText(file);
+    });
+
+  // A backup that the app cannot read is not a backup: this is the local counterpart of the
+  // Drive restore, and it saves the current state before replacing anything.
+  const restoreLocal = async (file: File) => {
+    if (
+      !window.confirm(
+        `לשחזר את "${file.name}"? כל הנתונים הנוכחיים יוחלפו, וגיבוי שלהם יישמר אוטומטית.`
+      )
+    )
+      return;
+    setRestoring(true);
+    try {
+      const safety = await api.restoreBackup(await readText(file));
+      await refreshAll();
+      notify(`הנתונים שוחזרו. גיבוי המצב הקודם: ${safety}`);
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const importCsv = async (file: File) => {
+    setImporting(true);
+    try {
+      const summary = await api.importEntries(await readText(file));
+      await refreshAll();
+      notify(
+        `יובאו ${summary.imported} רשומות · ${summary.skipped} דולגו · ${summary.projectsCreated} פרויקטים חדשים`
+      );
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const installUpdate = async (url: string) => {
+    setInstalling(url);
+    try {
+      const path = await api.downloadUpdate(url);
+      notify(`הקובץ הורד (${path}) וההתקנה הופעלה`);
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setInstalling(null);
     }
   };
 
@@ -229,6 +290,13 @@ export default function SettingsView() {
               min={0}
               onSave={(value) => void save("idlePauseMinutes", String(value))}
             />
+            <NumberSetting
+              label="התראה על טיימר ארוך (שעות)"
+              hint="התראה כשטיימר רץ יותר מזה בלי אישור. 0 מבטל"
+              value={settingNumber(local, "longTimerHours", 5)}
+              min={0}
+              onSave={(value) => void save("longTimerHours", String(value))}
+            />
           </div>
           <div style={{ marginTop: 8 }}>
             <Toggle
@@ -240,6 +308,64 @@ export default function SettingsView() {
           </div>
         </Card>
       </div>
+
+      <Card title="חשבוניות וסוגי עבודה" subtitle="הפרטים שמופיעים בדוח/חשבונית המודפסת מהמסך דוחות">
+        <div className="form-grid">
+          <Field label="שם העסק">
+            <Input
+              value={settingString(local, "businessName", "")}
+              placeholder="השם שיופיע בראש המסמך"
+              onChange={(event) => setLocal((current) => ({ ...current, businessName: event.target.value }))}
+              onBlur={() => void save("businessName", settingString(local, "businessName", ""))}
+            />
+          </Field>
+          <Field label="ע.מ / ח.פ">
+            <Input
+              value={settingString(local, "businessTaxId", "")}
+              onChange={(event) => setLocal((current) => ({ ...current, businessTaxId: event.target.value }))}
+              onBlur={() => void save("businessTaxId", settingString(local, "businessTaxId", ""))}
+            />
+          </Field>
+          <Field label="כתובת">
+            <Input
+              value={settingString(local, "businessAddress", "")}
+              onChange={(event) => setLocal((current) => ({ ...current, businessAddress: event.target.value }))}
+              onBlur={() => void save("businessAddress", settingString(local, "businessAddress", ""))}
+            />
+          </Field>
+          <Field label="טלפון">
+            <Input
+              value={settingString(local, "businessPhone", "")}
+              onChange={(event) => setLocal((current) => ({ ...current, businessPhone: event.target.value }))}
+              onBlur={() => void save("businessPhone", settingString(local, "businessPhone", ""))}
+            />
+          </Field>
+          <NumberSetting
+            label="מע״מ (%)"
+            hint="0 מציג חשבונית בלי מע״מ"
+            value={settingNumber(local, "vatRate", 0)}
+            min={0}
+            max={100}
+            onSave={(value) => void save("vatRate", String(value))}
+          />
+          <Field label="סוגי עבודה" hint="מופרדים בפסיק; מוצעים בטופס הרשומה ובסינון">
+            <Input
+              value={settingString(local, "workTypes", "")}
+              placeholder="פיתוח,פגישות,אדמין"
+              onChange={(event) => setLocal((current) => ({ ...current, workTypes: event.target.value }))}
+              onBlur={() => void save("workTypes", settingString(local, "workTypes", ""))}
+            />
+          </Field>
+          <Field label="הערה בתחתית החשבונית" className="span-2">
+            <Input
+              value={settingString(local, "invoiceNote", "")}
+              placeholder="למשל: התשלום בתוך 30 יום, פרטי חשבון להעברה"
+              onChange={(event) => setLocal((current) => ({ ...current, invoiceNote: event.target.value }))}
+              onBlur={() => void save("invoiceNote", settingString(local, "invoiceNote", ""))}
+            />
+          </Field>
+        </div>
+      </Card>
 
       <div className="grid grid-2">
         <Card title="שעון צף" subtitle="חלון מינימליסטי שקוף שתמיד על המסך">
@@ -295,6 +421,12 @@ export default function SettingsView() {
             hint="הזמן והפרויקט הפעיל מופיעים בראש התפריט"
           />
           <Toggle
+            checked={settingBoolean(local, "globalHotkeyEnabled", true)}
+            onChange={(value) => void save("globalHotkeyEnabled", String(value))}
+            label="קיצור מקלדת גלובלי: Ctrl+Alt+Space"
+            hint="מתחיל או עוצר את הטיימר מכל תוכנה. אם צירוף אחר תופס אותו, הוא לא יירשם"
+          />
+          <Toggle
             checked={settingBoolean(local, "autostart", false)}
             onChange={(value) => void save("autostart", String(value))}
             label="הפעלה אוטומטית עם Windows"
@@ -321,11 +453,52 @@ export default function SettingsView() {
         actions={<Badge tone={driveStatus?.connected ? "ok" : "neutral"}>{driveStatus?.connected ? "מחובר" : "לא מחובר"}</Badge>}
       >
         <div className="stack" style={{ gap: 16 }}>
-          <div className="row">
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
             <Button variant="soft" icon="download" onClick={() => void localBackup()}>
               גיבוי מקומי עכשיו
             </Button>
-            <span className="muted small">נשמר בתיקיית WorkTime/backups שבמסמכים</span>
+            <Button
+              variant="ghost"
+              icon="refresh"
+              loading={restoring}
+              onClick={() => restoreInput.current?.click()}
+            >
+              שחזור מקובץ גיבוי
+            </Button>
+            <Button
+              variant="ghost"
+              icon="cloud"
+              loading={importing}
+              onClick={() => csvInput.current?.click()}
+            >
+              ייבוא שעות מ-CSV
+            </Button>
+            <input
+              ref={restoreInput}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: "none" }}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void restoreLocal(file);
+              }}
+            />
+            <input
+              ref={csvInput}
+              type="file"
+              accept=".csv,text/csv"
+              style={{ display: "none" }}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void importCsv(file);
+              }}
+            />
+            <span className="muted small">
+              שחזור מחליף את כל הנתונים (ונשמר גיבוי של המצב הנוכחי). ייבוא CSV מוסיף שעות ומדלג על
+              חופפות.
+            </span>
           </div>
 
           <div className="divider" />
@@ -522,6 +695,17 @@ export default function SettingsView() {
                         >
                           הורדה
                         </Button>
+                        {/\.(exe|msi)$/i.test(asset.name) && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            icon="download"
+                            loading={installing === asset.url}
+                            onClick={() => void installUpdate(asset.url)}
+                          >
+                            הורד והתקן
+                          </Button>
+                        )}
                         <span className="small mono">{asset.name}</span>
                         <span className="muted small">
                           {Math.max(1, Math.round(asset.size / 1024 / 1024))} MB

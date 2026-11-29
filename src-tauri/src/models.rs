@@ -29,6 +29,9 @@ pub struct Client {
     pub created_at: String,
     pub total_seconds: i64,
     pub unpaid_amount: f64,
+    /// When the oldest still-unpaid billable entry of this client started. `None` when the
+    /// client owes nothing, and the UI uses it to say how long a debt has been open.
+    pub oldest_unpaid_at: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -67,6 +70,11 @@ pub struct Entry {
     /// Seconds inside the entry that were not charged: the machine was asleep or the user
     /// was away. Shown so a shorter duration is explained instead of mysterious.
     pub paused_sec: i64,
+    /// Set while a manual pause is open. A paused entry is still the running one, but its
+    /// clock is frozen and the time it covers is not charged.
+    pub paused_at: Option<String>,
+    /// Free-form work type (פיתוח / פגישות / אדמין), empty when none was chosen.
+    pub tag: String,
     pub rate: f64,
     pub amount: f64,
     pub billable: bool,
@@ -127,6 +135,8 @@ pub struct TimerSnapshot {
     pub active: Option<Entry>,
     pub elapsed_sec: i64,
     pub running: bool,
+    /// A paused timer is running (the entry is open) but its clock is frozen.
+    pub paused: bool,
     pub project_name: Option<String>,
     pub client_name: Option<String>,
     pub description: String,
@@ -157,6 +167,9 @@ pub struct Report {
     pub by_day: Vec<SummaryRow>,
     pub by_client: Vec<SummaryRow>,
     pub by_project: Vec<SummaryRow>,
+    /// Hours and money per work type, so "how much of the week is actually billable" is a
+    /// number instead of a feeling.
+    pub by_tag: Vec<SummaryRow>,
     pub entries: Vec<Entry>,
 }
 
@@ -279,6 +292,16 @@ pub struct ProjectInput {
     pub archived: bool,
 }
 
+/// What a CSV import did, so the settings screen can report skipped rows too.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub imported: i64,
+    pub skipped: i64,
+    pub clients_created: i64,
+    pub projects_created: i64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryInput {
@@ -287,6 +310,8 @@ pub struct EntryInput {
     pub project_id: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub tag: String,
     pub started_at: String,
     pub ended_at: String,
     #[serde(default = "default_true")]

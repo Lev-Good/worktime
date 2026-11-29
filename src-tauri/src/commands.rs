@@ -13,7 +13,7 @@ type CmdResult<T> = Result<T, String>;
 
 const ENTRY_SELECT: &str = "SELECT e.id, e.profile_id, e.project_id, p.name, e.client_id, c.name,
         e.description, e.started_at, e.ended_at, e.duration_sec, e.rate_agorot, e.amount_agorot,
-        e.billable, e.paid, e.paused_sec
+        e.billable, e.paid, e.paused_sec, e.tag, e.paused_at
      FROM entries e
      LEFT JOIN projects p ON p.id = e.project_id
      LEFT JOIN clients c ON c.id = e.client_id";
@@ -35,6 +35,8 @@ fn map_entry(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
         billable: row.get::<_, i64>(12)? == 1,
         paid: row.get::<_, i64>(13)? == 1,
         paused_sec: row.get(14)?,
+        tag: row.get(15)?,
+        paused_at: row.get(16)?,
     })
 }
 
@@ -66,6 +68,10 @@ pub fn snapshot_of(conn: &Connection) -> TimerSnapshot {
             .map(|e| e.description.clone())
             .unwrap_or_default(),
         rate: active.as_ref().map(|e| e.rate).unwrap_or(0.0),
+        paused: active
+            .as_ref()
+            .map(|entry| entry.paused_at.is_some())
+            .unwrap_or(false),
         active,
     }
 }
@@ -257,7 +263,8 @@ pub fn list_clients(state: State<'_, AppState>) -> CmdResult<Vec<Client>> {
             "SELECT c.id, c.profile_id, c.name, c.contact, c.email, c.phone, c.address, c.notes,
                     c.hourly_rate_agorot, c.archived, c.created_at,
                     COALESCE((SELECT SUM(duration_sec) FROM entries WHERE client_id = c.id),0),
-                    COALESCE((SELECT SUM(amount_agorot) FROM entries WHERE client_id = c.id AND paid = 0 AND billable = 1),0)
+                    COALESCE((SELECT SUM(amount_agorot) FROM entries WHERE client_id = c.id AND paid = 0 AND billable = 1),0),
+                    (SELECT MIN(started_at) FROM entries WHERE client_id = c.id AND paid = 0 AND billable = 1)
              FROM clients c WHERE c.profile_id = ?1
              ORDER BY c.archived ASC, c.name COLLATE NOCASE ASC",
         )
@@ -278,6 +285,7 @@ pub fn list_clients(state: State<'_, AppState>) -> CmdResult<Vec<Client>> {
                 created_at: row.get(10)?,
                 total_seconds: row.get(11)?,
                 unpaid_amount: db::to_shekels(row.get::<_, i64>(12)?),
+                oldest_unpaid_at: row.get(13)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -540,6 +548,7 @@ pub fn list_entries(
     to: Option<String>,
     client_id: Option<String>,
     project_id: Option<String>,
+    tag: Option<String>,
     search: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -554,6 +563,7 @@ pub fn list_entries(
         to: &to,
         client_id: client_id.as_deref().filter(|value| !value.is_empty()),
         project_id: project_id.as_deref().filter(|value| !value.is_empty()),
+        tag: tag.as_deref().filter(|value| !value.is_empty()),
         search: search
             .as_deref()
             .map(str::trim)
@@ -572,18 +582,20 @@ struct EntryQuery<'a> {
     to: &'a str,
     client_id: Option<&'a str>,
     project_id: Option<&'a str>,
+    tag: Option<&'a str>,
     search: Option<&'a str>,
     limit: i64,
     offset: i64,
 }
 
 /// The filters shared by the page query and the totals query, so both always agree.
-/// It binds `?1`..`?6`; the page query continues with `?7` (limit) and `?8` (offset).
+/// It binds `?1`..`?7`; the page query continues with `?8` (limit) and `?9` (offset).
 const ENTRIES_FILTER: &str = r#"
     e.profile_id = ?1 AND e.started_at >= ?2 AND e.started_at <= ?3
       AND (?4 IS NULL OR e.client_id = ?4)
       AND (?5 IS NULL OR e.project_id = ?5)
-      AND (?6 IS NULL OR e.description LIKE ?6 ESCAPE '\')"#;
+      AND (?6 IS NULL OR e.description LIKE ?6 ESCAPE '\')
+      AND (?7 IS NULL OR e.tag = ?7)"#;
 
 /// One page of the journal plus the totals of every matching entry, so the screen never
 /// shows fewer rows than the numbers above it account for.
@@ -598,6 +610,7 @@ fn entries_for(conn: &Connection, profile: &str, query: &EntryQuery) -> EntriesP
         &query.client_id,
         &query.project_id,
         &search,
+        &query.tag,
     ];
 
     // Hours cover every matching entry; money only covers billable ones, exactly like the report.
@@ -619,7 +632,7 @@ fn entries_for(conn: &Connection, profile: &str, query: &EntryQuery) -> EntriesP
     let mut entries = Vec::new();
     if let Ok(mut stmt) = conn.prepare(&format!(
         "{ENTRY_SELECT} WHERE {ENTRIES_FILTER}
-         ORDER BY e.started_at DESC, e.id DESC LIMIT ?7 OFFSET ?8"
+         ORDER BY e.started_at DESC, e.id DESC LIMIT ?8 OFFSET ?9"
     )) {
         if let Ok(rows) = stmt.query_map(&binds[..], map_entry) {
             entries = rows.flatten().collect();
@@ -689,6 +702,7 @@ mod entries_tests {
             to,
             client_id: None,
             project_id: None,
+            tag: None,
             search,
             limit: 50,
             offset: 0,
@@ -759,47 +773,65 @@ mod entries_tests {
 pub fn start_timer(app: AppHandle, state: State<'_, AppState>, project_id: Option<String>, description: Option<String>) -> CmdResult<TimerSnapshot> {
     {
         let conn = lock(&state);
-        let _ = stop_active(&conn)?;
-        let profile = db::active_profile_id(&conn);
-        let client_id: Option<String> = match &project_id {
-            Some(pid) => conn
-                .query_row(
-                    "SELECT client_id FROM projects WHERE id = ?1",
-                    params![pid],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .flatten(),
-            None => None,
-        };
-        let rate = db::resolve_rate_agorot(&conn, project_id.as_deref(), client_id.as_deref(), &profile);
-        let description = description.unwrap_or_default().trim().to_string();
-        conn.execute(
-            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
-                ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7, 0, ?8, 0, ?6)",
-            params![
-                uuid::Uuid::new_v4().to_string(),
-                profile,
-                project_id,
-                client_id,
-                description,
-                db::now_str(),
-                rate,
-                db::setting_bool(&conn, "billableDefault", true) as i64
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        begin_entry(&conn, project_id, description, String::new(), None)?;
     }
     broadcast(&app);
     Ok(timer_snapshot(&app))
 }
 
+/// Starts a fresh entry, closing whatever ran before it. Shared by the buttons, the tray menu
+/// and "continue last", so all of them price and bill a new entry the same way.
+fn begin_entry(
+    conn: &Connection,
+    project_id: Option<String>,
+    description: Option<String>,
+    tag: String,
+    billable: Option<bool>,
+) -> Result<(), String> {
+    let _ = stop_active(conn)?;
+    let profile = db::active_profile_id(conn);
+    let client_id: Option<String> = match &project_id {
+        Some(pid) => conn
+            .query_row(
+                "SELECT client_id FROM projects WHERE id = ?1",
+                params![pid],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten(),
+        None => None,
+    };
+    let rate = db::resolve_rate_agorot(conn, project_id.as_deref(), client_id.as_deref(), &profile);
+    let description = description.unwrap_or_default().trim().to_string();
+    conn.execute(
+        "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
+            ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7, 0, ?8, 0, ?9, ?6)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            profile,
+            project_id,
+            client_id,
+            description,
+            db::now_str(),
+            rate,
+            billable.unwrap_or_else(|| db::setting_bool(conn, "billableDefault", true)) as i64,
+            tag
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Closes the running entry and returns the number of seconds it was credited with, or
 /// `None` when there was nothing to stop.
 fn stop_active(conn: &Connection) -> Result<Option<i64>, String> {
+    // A pause that is still open ends with the entry: those minutes were not worked.
+    if db::is_paused(conn) {
+        let _ = db::manual_resume(conn);
+    }
     db::sync_active_entry(conn);
     // The rate is read in agorot straight from the row, so the price is computed once,
     // in integers, without a shekel round trip in between.
@@ -833,6 +865,66 @@ pub fn stop_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Timer
     {
         let conn = lock(&state);
         let _ = stop_active(&conn)?;
+    }
+    broadcast(&app);
+    Ok(timer_snapshot(&app))
+}
+
+/// Freezes the running timer (lunch, a phone call) instead of stopping it, so the entry stays
+/// whole and the paused minutes are never billed.
+#[tauri::command]
+pub fn pause_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+    {
+        let conn = lock(&state);
+        if db::manual_pause(&conn).is_none() {
+            return Err("אין טיימר פעיל להשהות".into());
+        }
+    }
+    broadcast(&app);
+    Ok(timer_snapshot(&app))
+}
+
+#[tauri::command]
+pub fn resume_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+    {
+        let conn = lock(&state);
+        if db::manual_resume(&conn).is_none() {
+            return Err("הטיימר אינו מושהה".into());
+        }
+    }
+    broadcast(&app);
+    Ok(timer_snapshot(&app))
+}
+
+/// Starts a new entry that copies the project, description, tag and billable flag of the last
+/// finished one — the most common way a day's work is reported.
+#[tauri::command]
+pub fn continue_last_entry(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+    {
+        let conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        let last: Option<(Option<String>, String, i64, String)> = conn
+            .query_row(
+                "SELECT project_id, description, billable, tag FROM entries
+                 WHERE profile_id = ?1 AND ended_at IS NOT NULL
+                 ORDER BY started_at DESC LIMIT 1",
+                params![profile],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (project_id, description, billable, tag) =
+            last.ok_or("אין רשומה קודמת שאפשר להמשיך ממנה")?;
+        let description = Some(description).filter(|text| !text.trim().is_empty());
+        begin_entry(&conn, project_id, description, tag, Some(billable == 1))?;
     }
     broadcast(&app);
     Ok(timer_snapshot(&app))
@@ -880,7 +972,8 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
                 "UPDATE entries SET project_id = ?1, client_id = ?2, description = ?3, started_at = ?4,
                     ended_at = ?5, duration_sec = ?6, rate_agorot = ?7, amount_agorot = ?8,
                     billable = ?9, paid = ?10,
-                    payment_id = CASE WHEN ?10 = 0 THEN NULL ELSE payment_id END
+                    payment_id = CASE WHEN ?10 = 0 THEN NULL ELSE payment_id END,
+                    tag = ?12
                  WHERE id = ?11",
                 params![
                     entry.project_id,
@@ -893,15 +986,16 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
                     amount,
                     entry.billable as i64,
                     entry.paid as i64,
-                    id
+                    id,
+                    entry.tag.trim()
                 ],
             )
             .map_err(|e| e.to_string())?;
         } else {
             conn.execute(
                 "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
-                    ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?6)",
+                    ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?6)",
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     profile,
@@ -914,7 +1008,8 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
                     rate,
                     amount,
                     entry.billable as i64,
-                    entry.paid as i64
+                    entry.paid as i64,
+                    entry.tag.trim()
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1060,6 +1155,27 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
         }
     }
 
+    let mut by_tag = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(NULLIF(e.tag,''),'ללא תגית') AS tag,
+                COALESCE(SUM(e.duration_sec),0),
+                COALESCE(SUM(CASE WHEN e.billable = 1 THEN e.amount_agorot ELSE 0 END),0)
+         FROM entries e WHERE e.profile_id = ?1 AND e.started_at BETWEEN ?2 AND ?3
+         GROUP BY tag ORDER BY 2 DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![profile, from_ts, to_ts], |row| {
+            Ok(SummaryRow {
+                key: row.get(0)?,
+                label: row.get(0)?,
+                seconds: row.get(1)?,
+                earnings: db::to_shekels(row.get::<_, i64>(2)?),
+                color: None,
+            })
+        }) {
+            by_tag = rows.flatten().collect();
+        }
+    }
+
     let mut entries = Vec::new();
     if let Ok(mut stmt) = conn.prepare(&format!(
         "{ENTRY_SELECT} WHERE e.profile_id = ?1 AND e.started_at BETWEEN ?2 AND ?3
@@ -1082,6 +1198,7 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
         by_day,
         by_client,
         by_project,
+        by_tag,
         entries,
     }
 }
@@ -1235,6 +1352,142 @@ pub fn export_report_csv(app: AppHandle, state: State<'_, AppState>, from: Strin
     Ok(path.to_string_lossy().to_string())
 }
 
+/// The payment ledger as a CSV, for an accountant who asks "how much came in this year"
+/// rather than for the hours behind it.
+#[tauri::command]
+pub fn export_payments_csv(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+) -> CmdResult<String> {
+    let rows: Vec<(String, String, String, String, i64, String, String)> = {
+        let conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        let mut stmt = conn
+            .prepare(
+                "SELECT pm.paid_at, COALESCE(c.name,''), COALESCE(p.name,''), pm.method,
+                        pm.amount_agorot, pm.currency, pm.note
+                 FROM payments pm
+                 LEFT JOIN clients c ON c.id = pm.client_id
+                 LEFT JOIN projects p ON p.id = pm.project_id
+                 WHERE pm.profile_id = ?1 AND substr(pm.paid_at,1,10) BETWEEN ?2 AND ?3
+                 ORDER BY pm.paid_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![profile, from, to], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        mapped.flatten().collect()
+    };
+
+    let cell = |value: &str| format!("\"{}\"", value.replace('"', "\"\""));
+    let mut csv = String::from("\u{feff}תאריך,לקוח,פרויקט,אמצעי,סכום,מטבע,הערה\n");
+    for (paid_at, client, project, method, amount, currency, note) in rows {
+        let day = paid_at.get(..10).unwrap_or(&paid_at).to_string();
+        let line = [
+            cell(&day),
+            cell(&client),
+            cell(&project),
+            cell(&method),
+            format!("{:.2}", db::to_shekels(amount)),
+            cell(&currency),
+            cell(&note),
+        ]
+        .join(",");
+        csv.push_str(&line);
+        csv.push('\n');
+    }
+
+    let dir = dirs_backup_dir(&app)?;
+    let path = dir.join(format!("worktime-payments-{from}-{to}.csv"));
+    std::fs::write(&path, csv).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Replaces all data with a local JSON backup. The current state is written to the backups
+/// folder first, so a restore of the wrong file can itself be undone.
+#[tauri::command]
+pub fn restore_backup(app: AppHandle, json: String) -> CmdResult<String> {
+    let safety = write_local_backup(&app)?;
+    {
+        let state = app.state::<AppState>();
+        let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backup::import_json(&mut conn, &json)?;
+    }
+    broadcast(&app);
+    Ok(safety)
+}
+
+/// Imports hours from a CSV (Toggl/Clockify/Excel export) into the active profile.
+#[tauri::command]
+pub fn import_entries_csv(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    raw: String,
+) -> CmdResult<ImportSummary> {
+    let report = {
+        let mut conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        db::import_entries_csv(&mut conn, &profile, &raw)?
+    };
+    broadcast(&app);
+    Ok(ImportSummary {
+        imported: report.imported,
+        skipped: report.skipped,
+        clients_created: report.clients_created,
+        projects_created: report.projects_created,
+    })
+}
+
+/// Downloads a release installer and starts it, so updating is one click instead of a trip to
+/// the browser. Only GitHub's own download hosts are accepted, so a tampered release URL
+/// cannot point the app at an arbitrary executable.
+#[tauri::command]
+pub async fn download_update(app: AppHandle, url: String) -> CmdResult<String> {
+    let allowed = url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/");
+    if !allowed {
+        return Err("כתובת ההורדה אינה של GitHub".into());
+    }
+    let response = reqwest::get(&url).await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("ההורדה נכשלה ({})", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    let name = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("worktime-update.exe")
+        .split('?')
+        .next()
+        .unwrap_or("worktime-update.exe")
+        .replace(['/', '\\'], "");
+    let name = if name.is_empty() { "worktime-update.exe".to_string() } else { name };
+    let dir = dirs_backup_dir(&app)?.join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
 fn dirs_backup_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     let base = app
         .path()
@@ -1375,6 +1628,10 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: std::
             let result = if enabled { manager.enable() } else { manager.disable() };
             let _ = result;
         }
+    }
+
+    if let Some(value) = settings.get("globalHotkeyEnabled") {
+        crate::apply_hotkey(&app, value == "true");
     }
 
     if let Some(value) = settings.get("floatingEnabled") {

@@ -1532,3 +1532,21 @@ table.table {
 .floating-compact .floating-meta {
   display: none;
 }
+
+/* Printing an invoice should print the invoice, not the app around it. */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .modal .invoice-print,
+  .modal .invoice-print * {
+    visibility: visible;
+  }
+  .invoice-print {
+    position: absolute;
+    inset: 0;
+    padding: 24px;
+    background: #fff;
+    color: #000;
+  }
+}

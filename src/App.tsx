@@ -223,7 +223,11 @@ export default function App() {
               <span className="dot" />
               <strong>{fmtClock(timer?.elapsedSec ?? 0)}</strong>
               <span className="muted small">
-                {timer?.running ? timer.projectName ?? "ללא פרויקט" : "לא פעיל"}
+                {timer?.paused
+                  ? "מושהה"
+                  : timer?.running
+                    ? timer.projectName ?? "ללא פרויקט"
+                    : "לא פעיל"}
               </span>
             </button>
 

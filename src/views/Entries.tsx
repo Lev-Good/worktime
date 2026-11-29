@@ -24,8 +24,15 @@ type Preset = "today" | "week" | "month" | "custom";
 const PAGE_SIZE = 100;
 
 export default function Entries() {
-  const { currency, projects, clients, notify, reloadKey, timer } = useApp();
+  const { currency, projects, clients, settings, notify, reloadKey, timer } = useApp();
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [tag, setTag] = useState("");
+  // Kept after a delete so the toast-like bar can bring the exact entry back.
+  const [deleted, setDeleted] = useState<Entry | null>(null);
+  const workTypes = (settings.workTypes ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
   const [preset, setPreset] = useState<Preset>("week");
   const [from, setFrom] = useState(startOfWeekISO());
   const [to, setTo] = useState(todayISO());
@@ -59,6 +66,7 @@ export default function Entries() {
       to: range.to,
       clientId: clientId || null,
       projectId: projectId || null,
+      tag: tag || null,
       search: query || null,
       limit: PAGE_SIZE,
       offset: pageOffset,
@@ -106,6 +114,7 @@ export default function Entries() {
     range.to,
     clientId,
     projectId,
+    tag,
     query,
     timer.active?.id,
   ]);
@@ -130,10 +139,32 @@ export default function Entries() {
   };
 
   const remove = async (entry: Entry) => {
-    if (!window.confirm("למחוק את הרשומה? הפעולה אינה ניתנת לביטוי.")) return;
+    if (!window.confirm("למחוק את הרשומה? אפשר יהיה לשחזר אותה מיד לאחר המחיקה.")) return;
     try {
       await api.deleteEntry(entry.id);
+      // An entry with no end is the running timer; it cannot be re-saved as a closed record.
+      setDeleted(entry.endedAt ? entry : null);
       notify("הרשומה נמחקה");
+      load();
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
+  const undoDelete = async () => {
+    if (!deleted || !deleted.endedAt) return;
+    try {
+      await api.saveEntry({
+        projectId: deleted.projectId,
+        description: deleted.description,
+        tag: deleted.tag,
+        startedAt: deleted.startedAt,
+        endedAt: deleted.endedAt,
+        billable: deleted.billable,
+        paid: deleted.paid,
+      });
+      setDeleted(null);
+      notify("הרשומה שוחזרה");
       load();
     } catch (error) {
       notify(errorText(error), "error");
@@ -154,6 +185,7 @@ export default function Entries() {
       id: null,
       projectId: projectId || projects[0]?.id || null,
       description: "",
+      tag: "",
       startedAt: nowInputDateTime(),
       endedAt: nowInputDateTime(),
       billable: true,
@@ -165,6 +197,7 @@ export default function Entries() {
       id: entry.id,
       projectId: entry.projectId,
       description: entry.description,
+      tag: entry.tag,
       startedAt: toInputDateTime(entry.startedAt),
       endedAt: toInputDateTime(entry.endedAt ?? entry.startedAt),
       billable: entry.billable,
@@ -244,6 +277,14 @@ export default function Entries() {
               onChange={(event) => setProjectId(event.target.value)}
             />
           </Field>
+          <Field label="סוג עבודה">
+            <Select
+              value={tag}
+              placeholder="כל סוגי העבודה"
+              options={workTypes.map((type) => ({ value: type, label: type }))}
+              onChange={(event) => setTag(event.target.value)}
+            />
+          </Field>
           <Field label="חיפוש">
             <Input
               value={search}
@@ -257,6 +298,19 @@ export default function Entries() {
           </Button>
         </div>
       </Card>
+
+      {deleted && (
+        <div className="note">
+          <Icon name="info" size={16} />
+          <span>נמחקה רשומה של {fmtHM(deleted.durationSec)}.</span>
+          <Button size="sm" variant="soft" onClick={() => void undoDelete()}>
+            בטל מחיקה
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setDeleted(null)}>
+            סגור
+          </Button>
+        </div>
+      )}
 
       <Card bodyClass="flush">
         {entries.length === 0 ? (
@@ -300,6 +354,11 @@ export default function Entries() {
                     </td>
                     <td style={{ maxWidth: 260 }}>
                       <span className="muted small">{entry.description || "—"}</span>
+                      {entry.tag && (
+                        <div style={{ marginTop: 4 }}>
+                          <Badge tone="neutral">{entry.tag}</Badge>
+                        </div>
+                      )}
                       {entry.pausedSec > 0 && (
                         <div
                           className="muted small"
@@ -405,6 +464,20 @@ export default function Entries() {
                 onChange={(event) => setDraft({ ...draft, description: event.target.value })}
                 placeholder="מה נעשה בפועל?"
               />
+            </Field>
+            <Field label="סוג עבודה">
+              <Input
+                value={draft.tag}
+                list="work-types"
+                placeholder="פיתוח / פגישות / אדמין"
+                maxLength={40}
+                onChange={(event) => setDraft({ ...draft, tag: event.target.value })}
+              />
+              <datalist id="work-types">
+                {workTypes.map((type) => (
+                  <option key={type} value={type} />
+                ))}
+              </datalist>
             </Field>
             <Field label="חיוב">
               <Select
