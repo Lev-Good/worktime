@@ -4,7 +4,7 @@
 [Keep a Changelog](https://keepachangelog.com/he/1.1.0/), והמספור על
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] — 2026-11-29
 
 ### תוקן
 - תשלום מסמן כשולם רק את הרשומות שסכומו מכסה, מהוותיקה לחדשה, במקום לסגור את כל השעות של
