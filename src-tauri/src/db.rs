@@ -992,8 +992,9 @@ pub fn delete_payment(conn: &Connection, payment_id: &str) -> Result<(), String>
 
 /// How many other entries of the profile share any part of `[start, end)`.
 ///
-/// A running entry has no end yet, so it is treated as reaching far into the future: adding a
-/// record that covers the minutes the timer is already charging would duplicate them.
+/// A running entry has no end yet, so it ends at this moment: a record covering the minutes the
+/// timer is already charging would duplicate them, while a later record — an appointment that
+/// has not started — is not a clash just because the timer happens to be running.
 pub fn overlapping_entries(
     conn: &Connection,
     profile_id: &str,
@@ -1005,8 +1006,8 @@ pub fn overlapping_entries(
         "SELECT COUNT(*) FROM entries
          WHERE profile_id = ?1 AND id <> ?2
            AND started_at < ?3
-           AND COALESCE(ended_at, '9999-12-31T23:59:59') > ?4",
-        params![profile_id, entry_id.unwrap_or(""), end, start],
+           AND COALESCE(ended_at, ?5) > ?4",
+        params![profile_id, entry_id.unwrap_or(""), end, start, now_str()],
         |row| row.get(0),
     )
     .unwrap_or(0)
@@ -1925,6 +1926,30 @@ mod tests {
             ),
             0,
             "an entry does not overlap itself while being edited"
+        );
+    }
+
+    #[test]
+    fn a_running_entry_blocks_only_the_time_it_has_already_charged() {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        insert_test_running_entry(&conn, "run", &profile, 3600, 10_000);
+        let now = Local::now().naive_local();
+        let at = |offset: i64| {
+            (now + Duration::seconds(offset))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string()
+        };
+
+        assert_eq!(
+            overlapping_entries(&conn, &profile, None, &at(-300), &at(300)),
+            1,
+            "a record over the minutes already charged is a clash"
+        );
+        assert_eq!(
+            overlapping_entries(&conn, &profile, None, &at(1800), &at(3600)),
+            0,
+            "a record that starts later does not clash with a running timer"
         );
     }
 

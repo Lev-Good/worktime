@@ -419,22 +419,19 @@ fn touching_edges_do_not_overlap_but_a_shared_minute_does() {
 }
 
 #[test]
-fn a_running_entry_reaches_into_the_future() {
+fn a_running_entry_blocks_the_present_but_not_the_future() {
     let conn = db::test_connection();
     let profile = db::active_profile_id(&conn);
     db::insert_test_running_entry(&conn, "run", &profile, 3_600, 0);
 
-    let clash = db::overlapping_entries(&conn, &profile, None, &stamp(-30), &stamp(30));
-    assert_eq!(clash, 1, "a record now would duplicate the minutes being charged");
+    let now = db::overlapping_entries(&conn, &profile, None, &stamp(-30), &stamp(30));
+    assert_eq!(now, 1, "a record over the minutes being charged is a clash");
 
-    // A running entry is stored with `ended_at IS NULL`, which the overlap query reads as
-    // open-ended, so it also blocks a window later today. That is the documented rule: while a
-    // timer runs there is no way to know which minutes are already being charged.
-    let after = db::overlapping_entries(&conn, &profile, None, &stamp(120), &stamp(180));
-    assert_eq!(after, 1, "a running timer blocks later windows too");
+    let future = db::overlapping_entries(&conn, &profile, None, &stamp(120), &stamp(180));
+    assert_eq!(future, 0, "a later appointment is not a clash just because a timer runs");
 
-    let before = db::overlapping_entries(&conn, &profile, None, &stamp(-300), &stamp(-240));
-    assert_eq!(before, 0, "a window that ended before the timer started is free");
+    let past = db::overlapping_entries(&conn, &profile, None, &stamp(-300), &stamp(-240));
+    assert_eq!(past, 0, "a window that ended before the timer started is free");
 }
 
 // ---------------------------------------------------------------- notifications
