@@ -74,3 +74,28 @@ jobs:
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
+
+      # The app only runs an installer whose signature matches the key compiled into it, so
+      # every release asset is signed and the `.sig` files are attached to the release.
+      # Without the secret the release still publishes, but the in-app installer refuses to
+      # run and points the user at this page instead.
+      - name: Sign installers
+        if: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $bundle = "src-tauri/target/release/bundle"
+          $installers = Get-ChildItem $bundle -Recurse -File | Where-Object { $_.Extension -in ".exe", ".msi" }
+          if (-not $installers) { throw "No installers found to sign" }
+          foreach ($file in $installers) {
+            npx tauri signer sign $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Signing failed for $($file.Name)" }
+          }
+          foreach ($sig in (Get-ChildItem $bundle -Recurse -File -Filter *.sig)) {
+            gh release upload "v$version" $sig.FullName --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Upload failed for $($sig.Name)" }
+          }

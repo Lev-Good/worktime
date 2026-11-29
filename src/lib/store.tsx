@@ -15,6 +15,7 @@ export type View =
   | "projects"
   | "reports"
   | "payments"
+  | "expenses"
   | "notifications"
   | "profiles"
   | "settings";

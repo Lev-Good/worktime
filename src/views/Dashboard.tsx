@@ -1,26 +1,41 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { settingNumber, useApp } from "../lib/store";
-import type { Dashboard as DashboardData, Entry } from "../lib/types";
+import type {
+  BackupHealth,
+  BudgetForecastRow,
+  Dashboard as DashboardData,
+  Entry,
+} from "../lib/types";
 import { Badge, BarChart, Button, Card, Empty, ProgressRing, Stat } from "../components/ui";
 import { Icon } from "../components/Icon";
-import { fmtClock, fmtHM, fmtMoney, fmtTime, relativeDay } from "../lib/format";
+import { fmtClock, fmtHM, fmtMoney, fmtTime, relativeDay, todayISO } from "../lib/format";
+import { hebrewDay } from "../lib/hebrew";
 
 export default function Dashboard() {
   const { settings, currency, timer, projects, navigate, notify, reloadKey } = useApp();
   const [data, setData] = useState<DashboardData | null>(null);
   const [recent, setRecent] = useState<Entry[]>([]);
+  const [forecast, setForecast] = useState<BudgetForecastRow[]>([]);
+  const [backup, setBackup] = useState<BackupHealth | null>(null);
   const [projectId, setProjectId] = useState("");
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    Promise.all([api.dashboard(), api.entries({ limit: 6 }).then((page) => page.entries)])
-      .then(([dashboardData, entries]) => {
+    Promise.all([
+      api.dashboard(),
+      api.entries({ limit: 6 }).then((page) => page.entries),
+      api.budgetForecast(),
+      api.backupHealth(),
+    ])
+      .then(([dashboardData, entries, budgetRows, health]) => {
         if (!alive) return;
         setData(dashboardData);
         setRecent(entries);
+        setForecast(budgetRows);
+        setBackup(health);
       })
       .catch((error) => notify(errorText(error), "error"));
     return () => {
@@ -42,6 +57,10 @@ export default function Dashboard() {
   // The backend prices the running entry the way stopping will (rounding included), so
   // show its amount instead of recomputing the raw elapsed time here.
   const liveEarnings = timer.active?.amount ?? 0;
+
+  // The Hebrew date and holiday belong next to the week, so a day off is visible before a
+  // timer is started on it.
+  const hebrewToday = useMemo(() => hebrewDay(todayISO()), []);
 
   const weekData = useMemo(
     () => (data?.weekDays ?? []).map((day) => ({ label: day.label, seconds: day.seconds })),
@@ -113,6 +132,30 @@ export default function Dashboard() {
 
   return (
     <div className="page">
+      {/* Deliberately quiet: a reminder, not a warning. The button lands on the backup card. */}
+      {backup && !backup.enabled && (
+        <div className="note">
+          <Icon name="cloud" size={16} />
+          <span>
+            גיבוי אוטומטי לא הופעל. הנתונים שמורים במחשב הזה — כדאי להפעיל גיבוי כדי שגם מחיקה
+            או תקלה לא ימחקו אותם.
+          </span>
+          <Button
+            size="sm"
+            variant="soft"
+            onClick={() => {
+              navigate("settings");
+              window.setTimeout(
+                () => document.getElementById("backup-card")?.scrollIntoView({ behavior: "smooth", block: "center" }),
+                160
+              );
+            }}
+          >
+            להפעלת הגיבוי
+          </Button>
+        </div>
+      )}
+
       <div className="grid grid-4">
         <Stat
           label="שעות היום"
@@ -296,7 +339,78 @@ export default function Dashboard() {
       </div>
 
       <div className="grid grid-2">
-        <Card title="השבוע במבט אחד" subtitle="שעות עבודה לפי יום">
+        <Card
+          title="רווח החודש"
+          subtitle="מה שנכנס פחות מה שיצא"
+          actions={
+            <Badge tone={(data?.monthProfit ?? 0) >= 0 ? "ok" : "warn"}>
+              {fmtMoney(data?.monthProfit ?? 0, currency)}
+            </Badge>
+          }
+        >
+          <div className="kv">
+            <dt>הכנסות החודש</dt>
+            <dd>{fmtMoney(data?.monthEarnings ?? 0, currency)}</dd>
+            <dt>הוצאות החודש</dt>
+            <dd>{fmtMoney(data?.monthExpenses ?? 0, currency)}</dd>
+            <dt>רווח</dt>
+            <dd className={(data?.monthProfit ?? 0) >= 0 ? "" : "is-negative"}>
+              {fmtMoney(data?.monthProfit ?? 0, currency)}
+            </dd>
+          </div>
+          {Math.abs(data?.monthProfit ?? 0) >= 0 && (
+            <Button size="sm" variant="ghost" onClick={() => navigate("expenses")}>
+              לניהול ההוצאות
+            </Button>
+          )}
+        </Card>
+
+        <Card title="תחזית תקציב" subtitle="לפי הקצב של החודש, לא לפי מה שכבר נשרף">
+          {forecast.length === 0 ? (
+            <Empty
+              title="אין פרויקטים עם תקציב"
+              hint="הגדירו תקציב לפרויקט כדי לקבל התראה לפני שהכסף נגמר, ולא אחרי."
+            />
+          ) : (
+            <div className="stack" style={{ gap: 12 }}>
+              {forecast.map((row) => (
+                <div key={row.projectId} className="row" style={{ justifyContent: "space-between" }}>
+                  <div className="list-main">
+                    <strong>{row.name}</strong>
+                    <span>
+                      {fmtMoney(row.spent, currency)} מתוך {fmtMoney(row.budget, currency)}
+                    </span>
+                  </div>
+                  <Badge
+                    tone={row.state === "over" ? "warn" : row.state === "watch" ? "accent" : "ok"}
+                  >
+                    {row.state === "over"
+                      ? "חריגה"
+                      : row.state === "watch"
+                        ? `נותרו ${row.daysUntilOver ?? 0} ימים`
+                        : "בקצב תקין"}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      </div>
+
+      <div className="grid grid-2">
+        <Card
+          title="השבוע במבט אחד"
+          subtitle={
+            hebrewToday
+              ? `${hebrewToday.label}${hebrewToday.holiday ? ` · ${hebrewToday.holiday}` : ""}`
+              : "שעות עבודה לפי יום"
+          }
+          actions={
+            <Badge tone={backup?.enabled ? "ok" : "neutral"}>
+              {backup?.enabled ? "גיבוי פעיל" : "ללא גיבוי אוטומטי"}
+            </Badge>
+          }
+        >
           {weekData.length > 0 ? (
             <BarChart data={weekData} format={fmtHM} goalSeconds={goalSeconds} />
           ) : (

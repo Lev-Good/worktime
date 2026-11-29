@@ -19,6 +19,10 @@ export type Client = {
   address: string;
   notes: string;
   hourlyRate: number | null;
+  /** Empty when the client is billed in the profile's currency. */
+  currency: string;
+  /** How many base-currency units one unit of `currency` is worth. */
+  currencyRate: number;
   archived: boolean;
   createdAt: string;
   totalSeconds: number;
@@ -83,10 +87,61 @@ export type Payment = {
   projectName: string | null;
   amount: number;
   currency: string;
+  rateToBase: number;
+  /** The amount converted to the profile's currency, which totals add up. */
+  baseAmount: number;
   method: string;
   note: string;
   paidAt: string;
   createdAt: string;
+};
+
+export type Expense = {
+  id: string;
+  profileId: string;
+  projectId: string | null;
+  projectName: string | null;
+  clientId: string | null;
+  clientName: string | null;
+  category: string;
+  description: string;
+  amount: number;
+  spentAt: string;
+  billable: boolean;
+  createdAt: string;
+};
+
+export type ExpenseInput = {
+  id?: string | null;
+  projectId: string | null;
+  clientId: string | null;
+  category: string;
+  description: string;
+  amount: number;
+  spentAt: string;
+};
+
+export type BudgetForecastRow = {
+  projectId: string;
+  name: string;
+  budget: number;
+  spent: number;
+  projected: number;
+  state: "safe" | "watch" | "over" | "unset";
+  daysUntilOver: number | null;
+};
+
+export type BackupHealth = {
+  enabled: boolean;
+  driveConnected: boolean;
+  lastBackupAt: string;
+  hoursSince: number | null;
+};
+
+export type LockStatus = {
+  enabled: boolean;
+  locked: boolean;
+  hint: string;
 };
 
 export type PaymentSettlement = {
@@ -137,6 +192,8 @@ export type Report = {
   totalEarnings: number;
   paidEarnings: number;
   unpaidEarnings: number;
+  totalExpenses: number;
+  profit: number;
   entryCount: number;
   byDay: SummaryRow[];
   byClient: SummaryRow[];
@@ -155,6 +212,10 @@ export type Dashboard = {
   weekEarnings: number;
   unpaidTotal: number;
   paidTotal: number;
+  todayExpenses: number;
+  monthEarnings: number;
+  monthExpenses: number;
+  monthProfit: number;
   entriesToday: number;
   activeProjects: number;
   activeClients: number;
@@ -173,7 +234,13 @@ export type Bootstrap = {
   autostartEnabled: boolean;
 };
 
-export type UpdateAsset = { name: string; url: string; size: number };
+export type UpdateAsset = {
+  name: string;
+  url: string;
+  size: number;
+  /** The published minisign signature, or null when the release was not signed. */
+  signatureUrl: string | null;
+};
 
 export type UpdateInfo = {
   currentVersion: string;
@@ -206,6 +273,8 @@ export type ClientInput = {
   address: string;
   notes: string;
   hourlyRate: number | null;
+  currency: string;
+  currencyRate: number;
   archived: boolean;
 };
 
@@ -237,6 +306,8 @@ export type PaymentInput = {
   clientId: string | null;
   projectId: string | null;
   amount: number;
+  currency: string;
+  rateToBase: number | null;
   method: string;
   note: string;
   paidAt: string;

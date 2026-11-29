@@ -45,6 +45,13 @@ fn entry(
     billable: i64,
 ) {
     let amount = db::amount_agorot(seconds, rate);
+    // Fixtures are stored the way the app stores them: UTC with a trailing Z.
+    let start = db::parse_local(start).map(db::format_stamp).unwrap_or_else(|| start.to_string());
+    let end = end.map(|value| {
+        db::parse_local(value)
+            .map(db::format_stamp)
+            .unwrap_or_else(|| value.to_string())
+    });
     conn.execute(
         "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
             ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
@@ -294,6 +301,8 @@ fn draft<'a>(client: Option<&'a str>, amount: f64) -> PaymentDraft<'a> {
         client_id: client,
         project_id: None,
         amount,
+        currency: "",
+        rate_to_base: 1.0,
         method: "bank",
         note: "",
         paid_at: "2026-02-01",
@@ -672,4 +681,145 @@ fn a_copy_of_the_live_database_is_v6_and_internally_consistent() {
     let _ = std::fs::remove_file(&scratch);
     let _ = std::fs::remove_file(format!("{}-wal", scratch.display()));
     let _ = std::fs::remove_file(format!("{}-shm", scratch.display()));
+}
+
+// ------------------------------------------------------------- timezone storage
+
+#[test]
+fn a_legacy_wall_clock_stamp_is_read_as_the_instant_it_named() {
+    let local = db::parse_local("2026-11-01T09:00:00").expect("legacy stamp");
+    let utc = db::parse_local("2026-11-01T09:00:00Z").expect("utc stamp");
+    let offset = (local - utc).num_hours().abs();
+    assert!(
+        (2..=3).contains(&offset),
+        "the same wall clock should be the local offset away from UTC, got {offset}"
+    );
+}
+
+#[test]
+fn a_local_day_becomes_a_utc_range_that_contains_it() {
+    let start = db::range_start("2026-11-29");
+    let end = db::range_end("2026-11-29");
+    assert!(start.ends_with('Z') && end.ends_with('Z'));
+    assert!(start < end, "the range must not be empty");
+    let inside = db::parse_local("2026-11-29T12:00:00Z").expect("stamp");
+    let from = db::parse_local(&start).expect("start");
+    let to = db::parse_local(&end).expect("end");
+    assert!(from <= inside && inside <= to, "noon UTC is inside its own day");
+}
+
+// -------------------------------------------------------------------- expenses
+
+#[test]
+fn an_expense_counts_only_inside_its_own_range() {
+    let conn = db::test_connection();
+    let profile = db::active_profile_id(&conn);
+    let draft = db::ExpenseDraft {
+        project_id: None,
+        client_id: None,
+        category: "software",
+        description: "Figma",
+        amount: 123.45,
+        spent_at: "2026-11-02T10:00:00",
+    };
+    let id = db::save_expense(&conn, &profile, None, &draft).expect("expense");
+
+    let november = db::expense_total(
+        &conn,
+        &profile,
+        &db::range_start("2026-11-01"),
+        &db::range_end("2026-11-30"),
+    );
+    let december = db::expense_total(
+        &conn,
+        &profile,
+        &db::range_start("2026-12-01"),
+        &db::range_end("2026-12-31"),
+    );
+    assert_eq!(november, 12_345);
+    assert_eq!(december, 0, "an expense does not leak into another month");
+
+    db::delete_expense(&conn, &profile, &id).expect("delete");
+    let after = db::expense_total(
+        &conn,
+        &profile,
+        &db::range_start("2026-11-01"),
+        &db::range_end("2026-11-30"),
+    );
+    assert_eq!(after, 0);
+}
+
+#[test]
+fn an_expense_without_a_positive_amount_is_refused() {
+    let conn = db::test_connection();
+    let profile = db::active_profile_id(&conn);
+    let draft = db::ExpenseDraft {
+        project_id: None,
+        client_id: None,
+        category: "",
+        description: "",
+        amount: 0.0,
+        spent_at: "2026-11-02T10:00:00",
+    };
+    assert!(db::save_expense(&conn, &profile, None, &draft).is_err());
+}
+
+// ------------------------------------------------------------------- currencies
+
+#[test]
+fn a_foreign_payment_keeps_its_currency_rate_and_converted_amount() {
+    let conn = db::test_connection();
+    let profile = db::active_profile_id(&conn);
+    let draft = PaymentDraft {
+        client_id: None,
+        project_id: None,
+        amount: 100.0,
+        currency: "USD",
+        rate_to_base: 3.7,
+        method: "bank",
+        note: "",
+        paid_at: "2026-11-02T10:00:00",
+        mark_entries_paid: false,
+    };
+    db::save_payment(&conn, &profile, "fx1", &draft).expect("payment");
+
+    let (currency, rate, base, amount): (String, f64, i64, i64) = conn
+        .query_row(
+            "SELECT currency, rate_to_base, base_amount_agorot, amount_agorot
+             FROM payments WHERE id = 'fx1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("payment row");
+    assert_eq!(currency, "USD");
+    assert_eq!(amount, 10_000, "the client's amount is kept as typed");
+    assert_eq!(rate, 3.7);
+    assert_eq!(base, 37_000, "totals add the converted amount");
+}
+
+#[test]
+fn a_payment_without_a_rate_is_treated_as_the_profile_currency() {
+    let conn = db::test_connection();
+    let profile = db::active_profile_id(&conn);
+    let draft = PaymentDraft {
+        client_id: None,
+        project_id: None,
+        amount: 50.0,
+        currency: "",
+        rate_to_base: 0.0,
+        method: "bank",
+        note: "",
+        paid_at: "2026-11-02T10:00:00",
+        mark_entries_paid: false,
+    };
+    db::save_payment(&conn, &profile, "same", &draft).expect("payment");
+    let (currency, base): (String, i64) = conn
+        .query_row(
+            "SELECT currency, base_amount_agorot FROM payments WHERE id = 'same'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("row");
+    assert_eq!(currency, db::profile_currency(&conn, &profile));
+    assert_eq!(base, 5_000);
 }

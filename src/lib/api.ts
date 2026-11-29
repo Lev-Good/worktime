@@ -1,8 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  BackupHealth,
   Bootstrap,
+  BudgetForecastRow,
   Client,
+  Expense,
+  ExpenseInput,
+  LockStatus,
   ClientInput,
   Dashboard,
   DriveFile,
@@ -66,6 +71,22 @@ export const api = {
   restoreBackup: (json: string) => invoke<string>("restore_backup", { json }),
   importEntries: (raw: string) => invoke<ImportSummary>("import_entries_csv", { raw }),
 
+  expenses: () => invoke<Expense[]>("list_expenses"),
+  saveExpense: (expense: ExpenseInput) => invoke<string>("save_expense", { expense }),
+  deleteExpense: (id: string) => invoke<void>("delete_expense", { id }),
+  budgetForecast: () => invoke<BudgetForecastRow[]>("budget_forecast"),
+  backupHealth: () => invoke<BackupHealth>("backup_health"),
+
+  lockStatus: () => invoke<LockStatus>("lock_status"),
+  unlock: (password: string) => invoke<boolean>("unlock", { password }),
+  setPassword: (current: string, password: string, hint: string) =>
+    invoke<void>("set_password", { current, password, hint }),
+  clearPassword: (current: string) => invoke<void>("clear_password", { current }),
+
+  log: (level: string, message: string) => invoke<void>("frontend_log", { level, message }),
+  openLogs: () => invoke<void>("open_logs"),
+  exportDiagnostics: (note: string) => invoke<string>("export_diagnostics", { note }),
+
   payments: () => invoke<Payment[]>("list_payments"),
   savePayment: (payment: PaymentInput) =>
     invoke<PaymentSettlement>("save_payment", { payment }),
@@ -85,7 +106,8 @@ export const api = {
   timer: () => invoke<TimerSnapshot>("timer"),
 
   checkUpdates: (force = false) => invoke<UpdateInfo>("check_updates", { force }),
-  downloadUpdate: (url: string) => invoke<string>("download_update", { url }),
+  downloadUpdate: (url: string, signatureUrl: string | null) =>
+    invoke<string>("download_update", { url, signatureUrl }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   backupLocal: () => invoke<string>("backup_local"),
   showMain: (view?: string) => invoke<void>("show_main", { view: view ?? null }),

@@ -1,5 +1,36 @@
 use crate::models::{UpdateAsset, UpdateInfo};
+use base64::Engine;
+use minisign_verify::{PublicKey, Signature};
 use std::time::Duration;
+
+/// The public half of the key the release workflow signs installers with.
+///
+/// It is compiled into the app on purpose: an attacker who can replace the download must
+/// also replace the binary to change this, and replacing the binary is the thing the
+/// signature is meant to prevent.
+pub const UPDATE_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlBN0VBRkMwOUY3RkIxOTQKUldTVXNYK2Z3SzkrbXJ2c2MxcjFmai8vNm1Oa2NFbkN1MkRNb1hMMEQvbzVKWDFnVzNvTWdtcU0K";
+
+/// Accepts the installer only if this exact byte sequence was signed by the release key.
+pub fn verify_installer(bytes: &[u8], signature: &str) -> Result<(), String> {
+    if UPDATE_PUBLIC_KEY.trim().is_empty() {
+        return Err("בגרסה זו לא הוגדר מפתח אימות לעדכונים".into());
+    }
+    let key = PublicKey::from_base64(UPDATE_PUBLIC_KEY)
+        .map_err(|_| "מפתח אימות העדכונים שבתוכנה אינו תקין".to_string())?;
+    // Tauri publishes the signature as base64 of the minisign signature file; the verifier
+    // wants the file itself, so the base64 is undone (plain text is accepted too).
+    let raw = signature.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|text| text.contains("untrusted comment"))
+        .unwrap_or_else(|| raw.to_string());
+    let signature = Signature::decode(&decoded)
+        .map_err(|_| "קובץ החתימה של העדכון אינו תקין".to_string())?;
+    key.verify(bytes, &signature, false)
+        .map_err(|_| "החתימה אינה תואמת לקובץ ההורדה".to_string())
+}
 
 fn parse_version(raw: &str) -> Vec<u64> {
     let cleaned = raw.trim().trim_start_matches('v');
@@ -84,6 +115,23 @@ pub async fn check(repo: &str, current: &str) -> Result<UpdateInfo, String> {
 
     let mut assets = Vec::new();
     if let Some(list) = payload.get("assets").and_then(|value| value.as_array()) {
+        // Signatures are published as `<installer name>.sig`, so the matching signature is
+        // found by name rather than by position in the release.
+        let mut signatures = std::collections::HashMap::new();
+        for asset in list {
+            let name = asset
+                .get("name")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            if let Some(base) = name.strip_suffix(".sig") {
+                let url = asset
+                    .get("browser_download_url")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                signatures.insert(base.to_string(), url);
+            }
+        }
         for asset in list {
             let name = asset
                 .get("name")
@@ -96,6 +144,7 @@ pub async fn check(repo: &str, current: &str) -> Result<UpdateInfo, String> {
                 continue;
             }
             assets.push(UpdateAsset {
+                signature_url: signatures.get(&name).cloned(),
                 name,
                 url: asset
                     .get("browser_download_url")

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { settingBoolean, settingNumber, settingString, useApp } from "../lib/store";
-import type { DriveStatus, Settings, UpdateInfo } from "../lib/types";
+import type { DriveStatus, LockStatus, Settings, UpdateInfo } from "../lib/types";
 import { Badge, Button, Card, Field, Input, Select, Toggle } from "../components/ui";
 import { Icon } from "../components/Icon";
 import { CURRENCY_OPTIONS, clampNumber, fmtDateTime } from "../lib/format";
@@ -54,6 +54,13 @@ export default function SettingsView() {
   const [restoring, setRestoring] = useState(false);
   const [importing, setImporting] = useState(false);
   const [installing, setInstalling] = useState<string | null>(null);
+  const [lock, setLock] = useState<LockStatus | null>(null);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [passwordHint, setPasswordHint] = useState("");
+  const [lockBusy, setLockBusy] = useState(false);
+  const [diagNote, setDiagNote] = useState("");
+  const [diagBusy, setDiagBusy] = useState(false);
   const restoreInput = useRef<HTMLInputElement>(null);
   const csvInput = useRef<HTMLInputElement>(null);
 
@@ -69,10 +76,18 @@ export default function SettingsView() {
       .driveStatus()
       .then((status) => alive && setDrive(status))
       .catch(() => undefined);
+    api
+      .lockStatus()
+      .then((status) => {
+        if (!alive) return;
+        setLock(status);
+        setPasswordHint(settingString(settings, "passwordHint", ""));
+      })
+      .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [reloadKey]);
+  }, [reloadKey, settings]);
 
   const save = async (key: string, value: string) => {
     setLocal((current) => ({ ...current, [key]: value }));
@@ -189,11 +204,13 @@ export default function SettingsView() {
     }
   };
 
-  const installUpdate = async (url: string) => {
+  const installUpdate = async (url: string, signatureUrl: string | null) => {
     setInstalling(url);
     try {
-      const path = await api.downloadUpdate(url);
-      notify(`הקובץ הורד (${path}) וההתקנה הופעלה`);
+      // The backend verifies the signature before running anything; a release without one
+      // comes back as an error that points the user at the release page.
+      const path = await api.downloadUpdate(url, signatureUrl);
+      notify(`הקובץ הורד (${path}) ואומת בחתימה, ההתקנה הופעלה`);
     } catch (error) {
       notify(errorText(error), "error");
     } finally {
@@ -211,6 +228,49 @@ export default function SettingsView() {
       notify(errorText(error), "error");
     } finally {
       setChecking(false);
+    }
+  };
+
+  const savePassword = async () => {
+    setLockBusy(true);
+    try {
+      await api.setPassword(currentPassword, newPassword, passwordHint);
+      setCurrentPassword("");
+      setNewPassword("");
+      setLock(await api.lockStatus());
+      notify("הסיסמה נשמרה — היא תידרש בכניסה הבאה");
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setLockBusy(false);
+    }
+  };
+
+  const removePassword = async () => {
+    setLockBusy(true);
+    try {
+      await api.clearPassword(currentPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setPasswordHint("");
+      setLock(await api.lockStatus());
+      notify("הסיסמה הוסרה — התוכנה תיפתח בלי נעילה");
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setLockBusy(false);
+    }
+  };
+
+  const exportDiagnostics = async () => {
+    setDiagBusy(true);
+    try {
+      const path = await api.exportDiagnostics(diagNote);
+      notify(`קובץ האבחון נשמר: ${path}`);
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setDiagBusy(false);
     }
   };
 
@@ -447,6 +507,53 @@ export default function SettingsView() {
         </Card>
       </div>
 
+      <Card title="נעילת התוכנה" subtitle="סיסמה שנדרשת בפתיחה — להגנה על הנתונים במחשב משותף">
+        <div className="form-grid">
+          <Field label={lock?.enabled ? "סיסמה נוכחית" : "סיסמה נוכחית (אם קיימת)"}>
+            <Input
+              type="password"
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+              placeholder="••••••••"
+            />
+          </Field>
+          <Field label="סיסמה חדשה" hint="לפחות 4 תווים">
+            <Input
+              type="password"
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.target.value)}
+              placeholder="••••••••"
+            />
+          </Field>
+          <Field label="רמז לסיסמה" hint="יוצג רק למי שלוחץ ׳שכחתי את הסיסמה׳">
+            <Input
+              value={passwordHint}
+              onChange={(event) => setPasswordHint(event.target.value)}
+              placeholder="לדוגמה: שם הכלב + שנה"
+            />
+          </Field>
+        </div>
+        <div className="row" style={{ marginTop: 10 }}>
+          <Button
+            variant="primary"
+            loading={lockBusy}
+            disabled={!newPassword}
+            onClick={() => void savePassword()}
+          >
+            {lock?.enabled ? "החלפת סיסמה" : "הפעלת נעילה"}
+          </Button>
+          {lock?.enabled && (
+            <Button variant="ghost" loading={lockBusy} onClick={() => void removePassword()}>
+              הסרת הסיסמה
+            </Button>
+          )}
+          <span className="muted small">
+            רק גיבוב (hash) של הסיסמה נשמר במסד — לא הסיסמה עצמה.
+          </span>
+        </div>
+      </Card>
+
+      <div id="backup-card">
       <Card
         title="גיבוי ושחזור"
         subtitle="גיבוי מקומי או לחשבון Google Drive — קובץ JSON אחד עם כל הנתונים"
@@ -603,7 +710,7 @@ export default function SettingsView() {
                       {driveStatus.files.map((file) => (
                         <tr key={file.id}>
                           <td className="mono small">{file.name}</td>
-                          <td>{fmtDateTime(file.createdAt.replace("T", " ").slice(0, 19))}</td>
+                          <td>{fmtDateTime(file.createdAt)}</td>
                           <td className="num">{Math.max(1, Math.round(file.size / 1024))} KB</td>
                           <td>
                             <div className="row-actions">
@@ -627,6 +734,7 @@ export default function SettingsView() {
           )}
         </div>
       </Card>
+      </div>
 
       <Card
         title="עדכוני גרסה"
@@ -676,7 +784,7 @@ export default function SettingsView() {
                 </div>
                 {updateInfo.publishedAt && (
                   <span className="muted small">
-                    פורסם: {fmtDateTime(updateInfo.publishedAt.slice(0, 19).replace("T", " "))}
+                    פורסם: {fmtDateTime(updateInfo.publishedAt)}
                   </span>
                 )}
                 <div className="release-notes">
@@ -701,9 +809,15 @@ export default function SettingsView() {
                             variant="primary"
                             icon="download"
                             loading={installing === asset.url}
-                            onClick={() => void installUpdate(asset.url)}
+                            disabled={!asset.signatureUrl}
+                            title={
+                              asset.signatureUrl
+                                ? "הקובץ יאומת בחתימה לפני הרצה"
+                                : "המהדורה לא פורסמה עם חתימה — הורידו ידנית מדף המהדורה"
+                            }
+                            onClick={() => void installUpdate(asset.url, asset.signatureUrl)}
                           >
-                            הורד והתקן
+                            {asset.signatureUrl ? "הורד והתקן" : "ללא חתימה"}
                           </Button>
                         )}
                         <span className="small mono">{asset.name}</span>
@@ -724,6 +838,44 @@ export default function SettingsView() {
                 </span>
               </div>
             )}
+          </div>
+        </div>
+      </Card>
+
+      <Card
+        title="לוגים ואבחון"
+        subtitle="כשמשהו נשבר, קובץ אחד עם כל מה שצריך כדי להבין למה"
+      >
+        <div className="stack" style={{ gap: 12 }}>
+          <p className="muted small">
+            התוכנה כותבת לוג מקומי מתגלגל (שבעה קבצים אחרונים). שום דבר לא נשלח לשום מקום —
+            ״ייצוא אבחון״ אוסף גרסה, מונה רשומות וסוף הלוג לקובץ אחד, ואתם מחליטים למי לשלוח
+            אותו.
+          </p>
+          <Field label="מה קרה? (יתווסף לקובץ האבחון)">
+            <Input
+              value={diagNote}
+              onChange={(event) => setDiagNote(event.target.value)}
+              placeholder="לדוגמה: התוכנה נסגרה כשהפעלתי טיימר מפרויקט עם תגית"
+            />
+          </Field>
+          <div className="row">
+            <Button variant="soft" icon="download" loading={diagBusy} onClick={() => void exportDiagnostics()}>
+              ייצוא קובץ אבחון
+            </Button>
+            <Button
+              variant="ghost"
+              icon="folder"
+              onClick={async () => {
+                try {
+                  await api.openLogs();
+                } catch (error) {
+                  notify(errorText(error), "error");
+                }
+              }}
+            >
+              פתיחת תיקיית הלוגים
+            </Button>
           </div>
         </div>
       </Card>

@@ -1550,3 +1550,22 @@ table.table {
     color: #000;
   }
 }
+
+/* The lock screen is the whole window while the app is locked: nothing behind it is loaded. */
+.lock-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg, #0b0d12);
+}
+
+.lock-card {
+  width: 100%;
+  max-width: 380px;
+}
+
+.is-negative {
+  color: #ff8a8a;
+}

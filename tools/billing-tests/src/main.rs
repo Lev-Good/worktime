@@ -4,6 +4,9 @@
 //! logic locked to Windows. These modules have no Tauri dependency, so including them by path
 //! gives every contributor (and a plain Linux CI job) the same safety net.
 
+#[path = "../../../src-tauri/src/core.rs"]
+mod core;
+
 #[path = "../../../src-tauri/src/db.rs"]
 mod db;
 

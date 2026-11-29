@@ -25,6 +25,11 @@ pub struct Client {
     pub address: String,
     pub notes: String,
     pub hourly_rate: Option<f64>,
+    /// The currency this client is billed in. Empty means "same as the profile".
+    pub currency: String,
+    /// How many base-currency units one unit of `currency` is worth, as agreed when the
+    /// client was set up. 1.0 means the same currency.
+    pub currency_rate: f64,
     pub archived: bool,
     pub created_at: String,
     pub total_seconds: i64,
@@ -103,6 +108,10 @@ pub struct Payment {
     pub project_name: Option<String>,
     pub amount: f64,
     pub currency: String,
+    /// How many base units one unit of `currency` was worth when the payment was recorded.
+    pub rate_to_base: f64,
+    /// The payment converted to the profile's currency, which is what totals add up.
+    pub base_amount: f64,
     pub method: String,
     pub note: String,
     pub paid_at: String,
@@ -163,6 +172,9 @@ pub struct Report {
     pub total_earnings: f64,
     pub paid_earnings: f64,
     pub unpaid_earnings: f64,
+    /// Money that went out in the same range, so the report can show profit.
+    pub total_expenses: f64,
+    pub profit: f64,
     pub entry_count: i64,
     pub by_day: Vec<SummaryRow>,
     pub by_client: Vec<SummaryRow>,
@@ -191,10 +203,67 @@ pub struct Dashboard {
     pub week_earnings: f64,
     pub unpaid_total: f64,
     pub paid_total: f64,
+    pub today_expenses: f64,
+    pub month_earnings: f64,
+    pub month_expenses: f64,
+    /// What is left of the month's income after the month's expenses.
+    pub month_profit: f64,
     pub entries_today: i64,
     pub active_projects: i64,
     pub active_clients: i64,
     pub week_days: Vec<DayStat>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Expense {
+    pub id: String,
+    pub profile_id: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub client_id: Option<String>,
+    pub client_name: Option<String>,
+    pub category: String,
+    pub description: String,
+    pub amount: f64,
+    pub spent_at: String,
+    pub billable: bool,
+    pub created_at: String,
+}
+
+/// One project's budget, projected to the end of the month at the current pace.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetForecastRow {
+    pub project_id: String,
+    pub name: String,
+    pub budget: f64,
+    pub spent: f64,
+    pub projected: f64,
+    /// `safe`, `watch` or `over`.
+    pub state: String,
+    pub days_until_over: Option<i64>,
+}
+
+/// Whether the data is actually being backed up, so the home screen can say so instead of
+/// leaving the user to hope.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupHealth {
+    pub enabled: bool,
+    pub drive_connected: bool,
+    /// Empty when no backup has ever run.
+    pub last_backup_at: String,
+    pub hours_since: Option<i64>,
+}
+
+/// The state of the app lock, as the lock screen needs it: on, locked, and the hint.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LockStatus {
+    pub enabled: bool,
+    pub locked: bool,
+    pub hint: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -215,6 +284,9 @@ pub struct UpdateAsset {
     pub name: String,
     pub url: String,
     pub size: u64,
+    /// The URL of the minisign signature published next to the installer, when the release
+    /// attached one. Without it the installer is offered as a manual download only.
+    pub signature_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -267,6 +339,10 @@ pub struct ClientInput {
     pub notes: String,
     #[serde(default)]
     pub hourly_rate: Option<f64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub currency_rate: Option<f64>,
     #[serde(default)]
     pub archived: bool,
 }
@@ -329,6 +405,12 @@ pub struct PaymentInput {
     #[serde(default)]
     pub project_id: Option<String>,
     pub amount: f64,
+    /// Empty means the profile's currency.
+    #[serde(default)]
+    pub currency: String,
+    /// How many base units one unit of `currency` is worth. `None` or 0 means 1.
+    #[serde(default)]
+    pub rate_to_base: Option<f64>,
     #[serde(default)]
     pub method: String,
     #[serde(default)]
@@ -336,6 +418,22 @@ pub struct PaymentInput {
     pub paid_at: String,
     #[serde(default)]
     pub mark_entries_paid: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpenseInput {
+    pub id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub description: String,
+    pub amount: f64,
+    pub spent_at: String,
 }
 
 #[derive(Debug, Deserialize)]

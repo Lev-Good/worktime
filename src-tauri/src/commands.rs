@@ -118,6 +118,7 @@ fn paid_total(conn: &Connection, profile: &str) -> i64 {
 
 #[tauri::command]
 pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Bootstrap> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     db::sync_active_entry(&conn);
     db::auto_close_stale(&conn);
@@ -169,6 +170,7 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Bootst
 
 #[tauri::command]
 pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     db::sync_active_entry(&conn);
     let profile = db::active_profile_id(&conn);
@@ -177,7 +179,10 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
         section_total(&conn, &profile, &db::today_start(), &db::today_end());
     let (week_seconds, week_earnings) =
         section_total(&conn, &profile, &db::week_start(), &db::today_end());
-    let (month_seconds, _) = section_total(&conn, &profile, &db::month_start(), &db::today_end());
+    let (month_seconds, month_earnings) =
+        section_total(&conn, &profile, &db::month_start(), &db::today_end());
+    let today_expenses = db::expense_total(&conn, &profile, &db::today_start(), &db::today_end());
+    let month_expenses = db::expense_total(&conn, &profile, &db::month_start(), &db::today_end());
 
     let unpaid_total: i64 = conn
         .query_row(
@@ -212,7 +217,7 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
 
     let mut per_day: Vec<(String, i64)> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT substr(started_at,1,10) AS day, SUM(duration_sec) FROM entries
+        "SELECT date(started_at,'localtime') AS day, SUM(duration_sec) FROM entries
          WHERE profile_id = ?1 AND started_at >= ?2 GROUP BY day",
     ) {
         if let Ok(rows) = stmt.query_map(params![profile, db::week_start()], |row| {
@@ -222,7 +227,7 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
         }
     }
 
-    let week_start_date = db::week_start()[..10].to_string();
+    let week_start_date = db::week_start_date();
     let names = ["א׳", "ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳"];
     let mut week_days = Vec::new();
     for index in 0..7 {
@@ -247,6 +252,13 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
         week_earnings: db::to_shekels(week_earnings),
         unpaid_total: db::to_shekels(unpaid_total),
         paid_total: db::to_shekels(paid_total),
+        today_expenses: db::to_shekels(today_expenses),
+        month_earnings: db::to_shekels(month_earnings),
+        month_expenses: db::to_shekels(month_expenses),
+        month_profit: db::to_shekels(crate::core::profit_agorot(
+            month_earnings,
+            month_expenses,
+        )),
         entries_today,
         active_projects,
         active_clients,
@@ -256,6 +268,7 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
 
 #[tauri::command]
 pub fn list_clients(state: State<'_, AppState>) -> CmdResult<Vec<Client>> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     let mut stmt = conn
@@ -264,7 +277,8 @@ pub fn list_clients(state: State<'_, AppState>) -> CmdResult<Vec<Client>> {
                     c.hourly_rate_agorot, c.archived, c.created_at,
                     COALESCE((SELECT SUM(duration_sec) FROM entries WHERE client_id = c.id),0),
                     COALESCE((SELECT SUM(amount_agorot) FROM entries WHERE client_id = c.id AND paid = 0 AND billable = 1),0),
-                    (SELECT MIN(started_at) FROM entries WHERE client_id = c.id AND paid = 0 AND billable = 1)
+                    (SELECT MIN(started_at) FROM entries WHERE client_id = c.id AND paid = 0 AND billable = 1),
+                    c.currency, c.currency_rate
              FROM clients c WHERE c.profile_id = ?1
              ORDER BY c.archived ASC, c.name COLLATE NOCASE ASC",
         )
@@ -286,6 +300,8 @@ pub fn list_clients(state: State<'_, AppState>) -> CmdResult<Vec<Client>> {
                 total_seconds: row.get(11)?,
                 unpaid_amount: db::to_shekels(row.get::<_, i64>(12)?),
                 oldest_unpaid_at: row.get(13)?,
+                currency: row.get(14)?,
+                currency_rate: row.get(15)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -299,6 +315,7 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
         return Err("יש להזין שם לקוח".into());
     }
     let id = {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         let id = client.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -309,10 +326,23 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        // Empty currency means "bill this client in the profile's currency", which is what
+        // every client created before currencies existed does.
+        let client_currency = client
+            .currency
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_uppercase();
+        let client_rate = client
+            .currency_rate
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or(1.0);
         if exists > 0 {
             conn.execute(
                 "UPDATE clients SET name = ?1, contact = ?2, email = ?3, phone = ?4, address = ?5,
-                    notes = ?6, hourly_rate_agorot = ?7, archived = ?8 WHERE id = ?9",
+                    notes = ?6, hourly_rate_agorot = ?7, archived = ?8, currency = ?9,
+                    currency_rate = ?10 WHERE id = ?11",
                 params![
                     name,
                     client.contact,
@@ -322,6 +352,8 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
                     client.notes,
                     client.hourly_rate.map(db::to_agorot),
                     client.archived as i64,
+                    client_currency,
+                    client_rate,
                     id
                 ],
             )
@@ -329,8 +361,8 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
         } else {
             conn.execute(
                 "INSERT INTO clients (id, profile_id, name, contact, email, phone, address, notes,
-                    hourly_rate_agorot, archived, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    hourly_rate_agorot, archived, created_at, currency, currency_rate)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     id,
                     profile,
@@ -342,7 +374,9 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
                     client.notes,
                     client.hourly_rate.map(db::to_agorot),
                     client.archived as i64,
-                    db::now_str()
+                    db::now_str(),
+                    client_currency,
+                    client_rate
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -350,11 +384,12 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
         id
     };
     crate::tray::refresh(&app);
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     conn.query_row(
         "SELECT c.id, c.profile_id, c.name, c.contact, c.email, c.phone, c.address, c.notes,
-                c.hourly_rate_agorot, c.archived, c.created_at, 0, 0
+                c.hourly_rate_agorot, c.archived, c.created_at, 0, 0, c.currency, c.currency_rate
          FROM clients c WHERE c.id = ?1 AND c.profile_id = ?2",
         params![id, profile],
         |row| {
@@ -374,6 +409,8 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
                 unpaid_amount: 0.0,
                 // A client that was just saved has no queried entries behind it yet.
                 oldest_unpaid_at: None,
+                currency: row.get(13)?,
+                currency_rate: row.get(14)?,
             })
         },
     )
@@ -383,6 +420,7 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
 #[tauri::command]
 pub fn delete_client(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         conn.execute("UPDATE projects SET client_id = NULL WHERE client_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -399,6 +437,7 @@ pub fn delete_client(app: AppHandle, state: State<'_, AppState>, id: String) -> 
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, AppState>) -> CmdResult<Vec<Project>> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     let mut stmt = conn
@@ -444,6 +483,7 @@ pub fn save_project(app: AppHandle, state: State<'_, AppState>, project: Project
         return Err("יש להזין שם פרויקט".into());
     }
     let id = {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         let id = project.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -497,6 +537,7 @@ pub fn save_project(app: AppHandle, state: State<'_, AppState>, project: Project
         id
     };
     crate::tray::refresh(&app);
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     conn.query_row(
@@ -531,6 +572,7 @@ pub fn save_project(app: AppHandle, state: State<'_, AppState>, project: Project
 #[tauri::command]
 pub fn delete_project(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         conn.execute("UPDATE entries SET project_id = NULL WHERE project_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -555,11 +597,13 @@ pub fn list_entries(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> CmdResult<EntriesPage> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     db::sync_active_entry(&conn);
     let profile = db::active_profile_id(&conn);
-    let from = from.unwrap_or_else(|| db::add_days(&db::today_end()[..10], -30) + "T00:00:00");
-    let to = to.unwrap_or_else(db::today_end);
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let from = db::range_start(&from.unwrap_or_else(|| db::add_days(&today, -30)));
+    let to = db::range_end(&to.unwrap_or(today));
     let query = EntryQuery {
         from: &from,
         to: &to,
@@ -774,6 +818,7 @@ mod entries_tests {
 #[tauri::command]
 pub fn start_timer(app: AppHandle, state: State<'_, AppState>, project_id: Option<String>, description: Option<String>) -> CmdResult<TimerSnapshot> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         begin_entry(&conn, project_id, description, String::new(), None)?;
     }
@@ -865,6 +910,7 @@ fn stop_active(conn: &Connection) -> Result<Option<i64>, String> {
 #[tauri::command]
 pub fn stop_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let _ = stop_active(&conn)?;
     }
@@ -877,6 +923,7 @@ pub fn stop_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Timer
 #[tauri::command]
 pub fn pause_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         if db::manual_pause(&conn).is_none() {
             return Err("אין טיימר פעיל להשהות".into());
@@ -889,6 +936,7 @@ pub fn pause_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Time
 #[tauri::command]
 pub fn resume_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         if db::manual_resume(&conn).is_none() {
             return Err("הטיימר אינו מושהה".into());
@@ -903,6 +951,7 @@ pub fn resume_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Tim
 #[tauri::command]
 pub fn continue_last_entry(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         let last: Option<(Option<String>, String, i64, String)> = conn
@@ -944,8 +993,12 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
     if ended < started {
         return Err("שעת הסיום חייבת להיות אחרי שעת ההתחלה".into());
     }
+    // One storage format, whoever sent the values: what goes in is the UTC stamp.
+    let start = db::format_stamp(started);
+    let end = db::format_stamp(ended);
     let seconds = (ended - started).num_seconds();
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         // Two records covering the same minutes would double-bill that time, so a new or
@@ -1014,8 +1067,9 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
                     entry.tag.trim()
                 ],
             )
-            .map_err(|e| e.to_string())?;
+                            .map_err(|e| e.to_string())?;
         }
+        log::info!(target: "entry", "saved {start}..{end} ({seconds}s)");
     }
     broadcast(&app);
     Ok(())
@@ -1024,6 +1078,7 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
 #[tauri::command]
 pub fn delete_entry(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         conn.execute("DELETE FROM entries WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -1035,6 +1090,7 @@ pub fn delete_entry(app: AppHandle, state: State<'_, AppState>, id: String) -> C
 #[tauri::command]
 pub fn set_entry_paid(app: AppHandle, state: State<'_, AppState>, id: String, paid: bool) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         // Un-marking an entry also forgets the payment that had settled it, so the entry
         // is not silently re-linked the next time that payment is edited.
@@ -1052,6 +1108,7 @@ pub fn set_entry_paid(app: AppHandle, state: State<'_, AppState>, id: String, pa
 
 #[tauri::command]
 pub fn report(state: State<'_, AppState>, from: String, to: String) -> CmdResult<Report> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     Ok(report_for(&conn, &from, &to))
 }
@@ -1060,8 +1117,10 @@ pub fn report(state: State<'_, AppState>, from: String, to: String) -> CmdResult
 fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
     db::sync_active_entry(conn);
     let profile = db::active_profile_id(conn);
-    let from_ts = format!("{from}T00:00:00");
-    let to_ts = format!("{to}T23:59:59");
+    // The range is entered as local dates and compared as the UTC instants those days
+    // actually begin and end at, so a late-evening entry never lands in the wrong day.
+    let from_ts = db::range_start(from);
+    let to_ts = db::range_end(to);
 
     // Hours cover every entry in the range; money only covers billable entries.
     let (total_seconds, total_earnings, entry_count): (i64, i64, i64) = conn
@@ -1093,16 +1152,16 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
 
     let mut by_day = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT substr(started_at,1,10) AS day, COALESCE(SUM(duration_sec),0),
+        "SELECT date(started_at,'localtime') AS day, COALESCE(SUM(duration_sec),0),
                 COALESCE(SUM(CASE WHEN billable = 1 THEN amount_agorot ELSE 0 END),0)
          FROM entries WHERE profile_id = ?1 AND started_at BETWEEN ?2 AND ?3
          GROUP BY day ORDER BY day ASC",
     ) {
         if let Ok(rows) = stmt.query_map(params![profile, from_ts, to_ts], |row| {
             let day: String = row.get(0)?;
-            let label = db::parse_local(&format!("{day}T00:00:00"))
+            let label = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d")
                 .map(|d| d.format("%d/%m").to_string())
-                .unwrap_or_else(|| day.clone());
+                .unwrap_or_else(|_| day.clone());
             Ok(SummaryRow {
                 key: day,
                 label,
@@ -1188,6 +1247,9 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
         }
     }
 
+    // Profit is what the report was missing: income minus the money spent to earn it.
+    let total_expenses = db::expense_total(conn, &profile, &from_ts, &to_ts);
+
     Report {
         from: from.to_string(),
         to: to.to_string(),
@@ -1196,6 +1258,8 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
         total_earnings: db::to_shekels(total_earnings),
         paid_earnings: db::to_shekels(paid_earnings),
         unpaid_earnings: db::to_shekels(total_earnings - paid_earnings),
+        total_expenses: db::to_shekels(total_expenses),
+        profit: db::to_shekels(crate::core::profit_agorot(total_earnings, total_expenses)),
         entry_count,
         by_day,
         by_client,
@@ -1364,6 +1428,7 @@ pub fn export_payments_csv(
     to: String,
 ) -> CmdResult<String> {
     let rows: Vec<(String, String, String, String, i64, String, String)> = {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         let mut stmt = conn
@@ -1421,6 +1486,7 @@ pub fn export_payments_csv(
 /// folder first, so a restore of the wrong file can itself be undone.
 #[tauri::command]
 pub fn restore_backup(app: AppHandle, json: String) -> CmdResult<String> {
+    log::info!(target: "backup", "restoring from {} bytes", json.len());
     let safety = write_local_backup(&app)?;
     {
         let state = app.state::<AppState>();
@@ -1455,12 +1521,19 @@ pub fn import_entries_csv(
 /// Downloads a release installer and starts it, so updating is one click instead of a trip to
 /// the browser. Only GitHub's own download hosts are accepted, so a tampered release URL
 /// cannot point the app at an arbitrary executable.
-#[tauri::command]
-pub async fn download_update(app: AppHandle, url: String) -> CmdResult<String> {
-    let allowed = url.starts_with("https://github.com/")
+fn is_github_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
         || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/");
-    if !allowed {
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    url: String,
+    signature_url: Option<String>,
+) -> CmdResult<String> {
+    if !is_github_url(&url) {
         return Err("כתובת ההורדה אינה של GitHub".into());
     }
     let response = reqwest::get(&url).await.map_err(|e| e.to_string())?;
@@ -1468,6 +1541,25 @@ pub async fn download_update(app: AppHandle, url: String) -> CmdResult<String> {
         return Err(format!("ההורדה נכשלה ({})", response.status()));
     }
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+
+    // Nothing downloaded from the network runs on this machine before its signature proves
+    // that the release owner built it. A release without a signature is a manual download
+    // from the release page, never a silent installer.
+    let signature_url = signature_url.ok_or(
+        "המהדורה הזו לא פורסמה עם חתימה, ולכן לא ניתן להתקין אותה מתוך התוכנה. אפשר להוריד אותה מדף המהדורה.",
+    )?;
+    if !is_github_url(&signature_url) {
+        return Err("כתובת החתימה אינה של GitHub".into());
+    }
+    let signature = reqwest::get(&signature_url)
+        .await
+        .map_err(|e| format!("לא ניתן להוריד את החתימה: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("החתימה אינה קריאה: {e}"))?;
+    crate::updates::verify_installer(&bytes, &signature)
+        .map_err(|e| format!("העדכון לא עבר אימות חתימה ולא יורד: {e}"))?;
+    log::info!(target: "update", "installer verified ({} bytes)", bytes.len());
     let name = url
         .rsplit('/')
         .next()
@@ -1503,12 +1595,14 @@ fn dirs_backup_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 
 #[tauri::command]
 pub fn list_payments(state: State<'_, AppState>) -> CmdResult<Vec<Payment>> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     let mut stmt = conn
         .prepare(
             "SELECT pm.id, pm.profile_id, pm.client_id, c.name, pm.project_id, p.name,
-                    pm.amount_agorot, pm.currency, pm.method, pm.note, pm.paid_at, pm.created_at
+                    pm.amount_agorot, pm.currency, pm.method, pm.note, pm.paid_at, pm.created_at,
+                    pm.rate_to_base, pm.base_amount_agorot
              FROM payments pm
              LEFT JOIN clients c ON c.id = pm.client_id
              LEFT JOIN projects p ON p.id = pm.project_id
@@ -1530,6 +1624,8 @@ pub fn list_payments(state: State<'_, AppState>) -> CmdResult<Vec<Payment>> {
                 note: row.get(9)?,
                 paid_at: row.get(10)?,
                 created_at: row.get(11)?,
+                rate_to_base: row.get(12)?,
+                base_amount: db::to_shekels(row.get::<_, i64>(13)?),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1539,6 +1635,7 @@ pub fn list_payments(state: State<'_, AppState>) -> CmdResult<Vec<Payment>> {
 #[tauri::command]
 pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: PaymentInput) -> CmdResult<PaymentSettlement> {
     let (settled, uncovered) = {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         let id = payment
@@ -1549,11 +1646,20 @@ pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: Payment
             client_id: payment.client_id.as_deref(),
             project_id: payment.project_id.as_deref(),
             amount: payment.amount,
+            currency: &payment.currency,
+            rate_to_base: payment.rate_to_base.unwrap_or(1.0),
             method: &payment.method,
             note: &payment.note,
             paid_at: &payment.paid_at,
             mark_entries_paid: payment.mark_entries_paid,
         };
+        log::info!(
+            target: "payment",
+            "payment {id}: {:.2} {} -> {} agorot",
+            payment.amount,
+            payment.currency,
+            db::to_agorot(payment.amount)
+        );
         db::save_payment(&conn, &profile, &id, &draft)?
     };
     broadcast(&app);
@@ -1566,6 +1672,7 @@ pub fn save_payment(app: AppHandle, state: State<'_, AppState>, payment: Payment
 #[tauri::command]
 pub fn delete_payment(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         db::delete_payment(&conn, &id)?;
     }
@@ -1577,6 +1684,7 @@ pub fn delete_payment(app: AppHandle, state: State<'_, AppState>, id: String) ->
 /// nothing about another business, and the unread badge in the UI is derived from this list.
 #[tauri::command]
 pub fn list_notifications(state: State<'_, AppState>) -> CmdResult<Vec<NotificationItem>> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     let rows = db::notifications_for(&conn, &profile, 120).map_err(|e| e.to_string())?;
@@ -1595,6 +1703,7 @@ pub fn list_notifications(state: State<'_, AppState>) -> CmdResult<Vec<Notificat
 
 #[tauri::command]
 pub fn mark_notification(state: State<'_, AppState>, id: String, read: bool) -> CmdResult<()> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     conn.execute(
@@ -1608,6 +1717,7 @@ pub fn mark_notification(state: State<'_, AppState>, id: String, read: bool) -> 
 #[tauri::command]
 pub fn clear_notifications(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         db::clear_notifications(&conn, &profile).map_err(|e| e.to_string())?;
@@ -1619,6 +1729,7 @@ pub fn clear_notifications(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 #[tauri::command]
 pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: std::collections::HashMap<String, String>) -> CmdResult<std::collections::HashMap<String, String>> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         for (key, value) in &settings {
             db::set_setting(&conn, key, value).map_err(|e| e.to_string())?;
@@ -1643,6 +1754,7 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: std::
     let _ = app.emit("settings-changed", ());
     let _ = app.emit("state-changed", ());
     crate::tray::refresh(&app);
+    require_unlocked(&state)?;
     let conn = lock(&state);
     Ok(db::all_settings(&conn))
 }
@@ -1664,6 +1776,7 @@ pub fn save_profile(app: AppHandle, state: State<'_, AppState>, profile: Profile
         return Err("יש להזין שם פרופיל".into());
     }
     let id = {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let id = profile.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let exists: i64 = conn
@@ -1710,6 +1823,7 @@ pub fn save_profile(app: AppHandle, state: State<'_, AppState>, profile: Profile
         id
     };
     crate::tray::refresh(&app);
+    require_unlocked(&state)?;
     let conn = lock(&state);
     conn.query_row(
         "SELECT id, name, hourly_rate_agorot, currency, color, is_active, created_at, 0
@@ -1734,6 +1848,7 @@ pub fn save_profile(app: AppHandle, state: State<'_, AppState>, profile: Profile
 #[tauri::command]
 pub fn delete_profile(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0))
@@ -1784,6 +1899,7 @@ fn duration_label(seconds: i64) -> String {
 #[tauri::command]
 pub fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         // Choosing the profile that is already active must not stop the running timer.
         if db::active_profile_id(&conn) == id {
@@ -1826,6 +1942,7 @@ pub fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: String) ->
 #[tauri::command]
 pub fn set_floating(app: AppHandle, state: State<'_, AppState>, visible: bool) -> CmdResult<bool> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         db::set_setting(&conn, "floatingEnabled", if visible { "true" } else { "false" })
             .map_err(|e| e.to_string())?;
@@ -1838,6 +1955,7 @@ pub fn set_floating(app: AppHandle, state: State<'_, AppState>, visible: bool) -
 
 #[tauri::command]
 pub fn timer(state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+    require_unlocked(&state)?;
     let conn = lock(&state);
     Ok(snapshot_of(&conn))
 }
@@ -1903,6 +2021,13 @@ pub(crate) fn write_local_backup(app: &AppHandle) -> CmdResult<String> {
         Local::now().format("%Y%m%d-%H%M%S")
     ));
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    // The home screen shows whether backups are actually happening; a manual one counts too.
+    let state = app.state::<AppState>();
+    {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = db::set_setting(&conn, "lastBackupAt", &db::now_str());
+    }
+    log::info!(target: "backup", "local backup written to {}", path.display());
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -1914,6 +2039,7 @@ pub fn backup_local(app: AppHandle) -> CmdResult<String> {
 #[tauri::command]
 pub fn notify(app: AppHandle, state: State<'_, AppState>, title: String, body: String) -> CmdResult<()> {
     {
+        require_unlocked(&state)?;
         let conn = lock(&state);
         if !db::setting_bool(&conn, "notificationsEnabled", true) {
             return Ok(());
@@ -1929,6 +2055,344 @@ pub fn notify(app: AppHandle, state: State<'_, AppState>, title: String, body: S
         .show();
     let _ = app.emit("state-changed", ());
     Ok(())
+}
+
+// ------------------------------------------------------------------------------- the guard
+
+const LOCKED_MESSAGE: &str = "התוכנה נעולה — יש להזין סיסמה כדי להמשיך";
+
+/// Every data command goes through here first. The UI lock screen is the polite part; this is
+/// the part that decides, so a locked app cannot be read through the IPC bridge either.
+fn require_unlocked(state: &State<'_, AppState>) -> CmdResult<()> {
+    if *state.locked.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Err(LOCKED_MESSAGE.into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------- app lock
+
+#[tauri::command]
+pub fn lock_status(state: State<'_, AppState>) -> CmdResult<LockStatus> {
+    // Deliberately not guarded: this is what the lock screen asks while the app is locked.
+    let conn = lock(&state);
+    let enabled = db::setting_bool(&conn, "passwordEnabled", false)
+        && !db::setting_or(&conn, "passwordHash", "").is_empty();
+    let locked = *state.locked.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(LockStatus {
+        enabled,
+        locked,
+        hint: db::setting_or(&conn, "passwordHint", ""),
+    })
+}
+
+#[tauri::command]
+pub fn unlock(state: State<'_, AppState>, password: String) -> CmdResult<bool> {
+    let stored = {
+        let conn = lock(&state);
+        db::setting_or(&conn, "passwordHash", "")
+    };
+    if !crate::password::verify(&password, &stored) {
+        log::warn!(target: "lock", "unlock refused: wrong password");
+        return Ok(false);
+    }
+    *state.locked.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    log::info!(target: "lock", "unlocked");
+    Ok(true)
+}
+
+/// Sets or replaces the lock password. Changing an existing one requires knowing it.
+#[tauri::command]
+pub fn set_password(
+    state: State<'_, AppState>,
+    current: String,
+    password: String,
+    hint: String,
+) -> CmdResult<()> {
+    require_unlocked(&state)?;
+    crate::password::validate(&password)?;
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    let existing = db::setting_or(&conn, "passwordHash", "");
+    if !existing.is_empty() && !crate::password::verify(&current, &existing) {
+        return Err("הסיסמה הנוכחית אינה נכונה".into());
+    }
+    let hash = crate::password::hash(&password)?;
+    db::set_setting(&conn, "passwordHash", &hash).map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "passwordHint", hint.trim()).map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "passwordEnabled", "true").map_err(|e| e.to_string())?;
+    log::info!(target: "lock", "password set");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_password(state: State<'_, AppState>, current: String) -> CmdResult<()> {
+    require_unlocked(&state)?;
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    let existing = db::setting_or(&conn, "passwordHash", "");
+    if !existing.is_empty() && !crate::password::verify(&current, &existing) {
+        return Err("הסיסמה הנוכחית אינה נכונה".into());
+    }
+    db::set_setting(&conn, "passwordHash", "").map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "passwordHint", "").map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "passwordEnabled", "false").map_err(|e| e.to_string())?;
+    *state.locked.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    log::info!(target: "lock", "password cleared");
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------- expenses
+
+#[tauri::command]
+pub fn list_expenses(state: State<'_, AppState>) -> CmdResult<Vec<Expense>> {
+    require_unlocked(&state)?;
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    let profile = db::active_profile_id(&conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.profile_id, e.project_id, p.name, e.client_id, c.name, e.category,
+                    e.description, e.amount_agorot, e.spent_at, e.billable, e.created_at
+             FROM expenses e
+             LEFT JOIN projects p ON p.id = e.project_id
+             LEFT JOIN clients c ON c.id = e.client_id
+             WHERE e.profile_id = ?1 ORDER BY e.spent_at DESC, e.created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile], |row| {
+            Ok(Expense {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                project_id: row.get(2)?,
+                project_name: row.get(3)?,
+                client_id: row.get(4)?,
+                client_name: row.get(5)?,
+                category: row.get(6)?,
+                description: row.get(7)?,
+                amount: db::to_shekels(row.get(8)?),
+                spent_at: row.get(9)?,
+                billable: row.get::<_, i64>(10)? == 1,
+                created_at: row.get(11)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+#[tauri::command]
+pub fn save_expense(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expense: ExpenseInput,
+) -> CmdResult<String> {
+    require_unlocked(&state)?;
+    let id = {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        let draft = db::ExpenseDraft {
+            project_id: expense.project_id.as_deref(),
+            client_id: expense.client_id.as_deref(),
+            category: &expense.category,
+            description: &expense.description,
+            amount: expense.amount,
+            spent_at: &expense.spent_at,
+        };
+        db::save_expense(&conn, &profile, expense.id.as_deref(), &draft)?
+    };
+    log::info!(target: "expenses", "expense saved {id}");
+    broadcast(&app);
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn delete_expense(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    require_unlocked(&state)?;
+    {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        db::delete_expense(&conn, &profile, &id)?;
+    }
+    log::info!(target: "expenses", "expense deleted {id}");
+    broadcast(&app);
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------ forecasts
+
+/// Projects each budgeted project's spend to the end of the month, so the alert arrives while
+/// there is still time to act on it instead of after the money is gone.
+#[tauri::command]
+pub fn budget_forecast(state: State<'_, AppState>) -> CmdResult<Vec<BudgetForecastRow>> {
+    require_unlocked(&state)?;
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    let profile = db::active_profile_id(&conn);
+    let (day, days) = db::month_progress();
+    let from = db::month_start();
+    let to = db::today_end();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.name, p.budget_agorot,
+                    COALESCE((SELECT SUM(e.amount_agorot) FROM entries e
+                              WHERE e.project_id = p.id AND e.billable = 1
+                                AND e.started_at BETWEEN ?2 AND ?3),0)
+             FROM projects p
+             WHERE p.profile_id = ?1 AND p.budget_agorot > 0 AND p.archived = 0
+             ORDER BY p.name COLLATE NOCASE",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String, i64, i64)> = stmt
+        .query_map(params![profile, from, to], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    Ok(rows
+        .into_iter()
+        .map(|(project_id, name, budget, spent)| {
+            let forecast = crate::core::budget_forecast(budget, spent, day, days);
+            BudgetForecastRow {
+                project_id,
+                name,
+                budget: db::to_shekels(budget),
+                spent: db::to_shekels(spent),
+                projected: db::to_shekels(forecast.projected_agorot),
+                state: match forecast.state {
+                    crate::core::BudgetState::Over => "over",
+                    crate::core::BudgetState::Watch => "watch",
+                    crate::core::BudgetState::Safe => "safe",
+                    crate::core::BudgetState::Unset => "unset",
+                }
+                .to_string(),
+                days_until_over: forecast.days_until_over,
+            }
+        })
+        .collect())
+}
+
+// -------------------------------------------------------------------------- backup health
+
+#[tauri::command]
+pub fn backup_health(state: State<'_, AppState>) -> CmdResult<BackupHealth> {
+    require_unlocked(&state)?;
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    let enabled = db::setting_bool(&conn, "backupEnabled", false);
+    let drive_connected = !db::setting_or(&conn, "gdriveAccount", "").is_empty();
+    let last_backup_at = db::setting_or(&conn, "lastBackupAt", "");
+    let hours_since = db::parse_local(&last_backup_at)
+        .map(|at| (db::now_utc() - at).num_hours())
+        .filter(|hours| *hours >= 0);
+    Ok(BackupHealth {
+        enabled,
+        drive_connected,
+        last_backup_at,
+        hours_since,
+    })
+}
+
+// --------------------------------------------------------------------------- diagnostics
+
+/// A UI error worth keeping: the console of a packaged app is not something a user can send.
+#[tauri::command]
+pub fn frontend_log(level: String, message: String) {
+    match level.as_str() {
+        "error" => log::error!(target: "ui", "{message}"),
+        "warn" => log::warn!(target: "ui", "{message}"),
+        _ => log::info!(target: "ui", "{message}"),
+    }
+}
+
+#[tauri::command]
+pub fn open_logs(app: AppHandle) -> CmdResult<()> {
+    let dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|e| format!("לא נמצאה תיקיית לוגים: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// One text file with everything a bug report needs: versions, row counts and the tail of the
+/// log. Nothing leaves the machine — the user decides whether to send it.
+#[tauri::command]
+pub fn export_diagnostics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note: String,
+) -> CmdResult<String> {
+    require_unlocked(&state)?;
+    let mut report = String::new();
+    report.push_str("WorkTime diagnostics\n");
+    report.push_str(&format!("version: {}\n", app.package_info().version));
+    report.push_str(&format!(
+        "generated: {}\n",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+    report.push_str(&format!("os: {}\n", std::env::consts::OS));
+    {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        let schema: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(-1);
+        report.push_str(&format!("schema: {schema}\n"));
+        for table in ["profiles", "clients", "projects", "entries", "payments", "expenses"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap_or(-1);
+            report.push_str(&format!("{table}: {count}\n"));
+        }
+    }
+    if !note.trim().is_empty() {
+        report.push_str(&format!("\nwhat happened:\n{}\n", note.trim()));
+    }
+
+    let log_dir = app.path().app_log_dir().ok();
+    if let Some(dir) = log_dir {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("log") {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if newest.as_ref().map(|(at, _)| modified > *at).unwrap_or(true) {
+                            newest = Some((modified, path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, path)) = newest {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let tail: String = text.chars().rev().take(60_000).collect::<String>();
+                    report.push_str("\n--- log tail ---\n");
+                    report.push_str(&tail.chars().rev().collect::<String>());
+                }
+            }
+        }
+    }
+
+    let dir = dirs_backup_dir(&app)?.join("diagnostics");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!(
+        "worktime-diagnostics-{}.txt",
+        Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    std::fs::write(&path, report).map_err(|e| e.to_string())?;
+    log::info!(target: "diagnostics", "exported to {}", path.display());
+    Ok(path.to_string_lossy().to_string())
 }
 
 pub fn spawn_ticker(app: AppHandle) {

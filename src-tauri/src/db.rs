@@ -1,4 +1,4 @@
-use chrono::{Datelike, Duration, Local, NaiveDateTime};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
@@ -6,7 +6,7 @@ use std::path::Path;
 /// The schema version this build writes. Every database — brand new or years old — reaches
 /// it by running the same steps, so a fresh install and an upgrade end up identical and the
 /// upgrade path is exercised by every test run.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Minutes without keyboard or mouse input after which a running timer stops charging,
 /// until the user is back. `0` turns the idle pause off.
@@ -41,6 +41,10 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("gdriveAccount", ""),
     ("lastBackupAt", ""),
     ("lastUpdateCheck", ""),
+    // The app lock. Only a hash is stored; the hint is written by the user.
+    ("passwordEnabled", "false"),
+    ("passwordHash", ""),
+    ("passwordHint", ""),
     ("billableDefault", "true"),
     ("firstRun", "true"),
     // A global shortcut makes the timer reachable from any window, which is the whole point
@@ -58,28 +62,100 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("workTypes", "פיתוח,פגישות,אדמין,תמיכה"),
 ];
 
+/// The current moment in UTC, which is what every stored timestamp is.
+///
+/// Storing UTC instead of a local wall-clock reading is what keeps a record honest across a
+/// daylight-saving switch and across a move to another timezone: the instant is the instant,
+/// and only the display is local.
+pub fn now_utc() -> NaiveDateTime {
+    Utc::now().naive_utc()
+}
+
+/// The one timestamp format the database uses: UTC, seconds, trailing `Z`. It is fixed-width
+/// and sorts correctly as a string, which every range query relies on.
+pub fn format_stamp(at: NaiveDateTime) -> String {
+    at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
 pub fn now_str() -> String {
-    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+    format_stamp(now_utc())
+}
+
+/// A local wall-clock reading as the UTC instant it names.
+fn local_to_utc(local: NaiveDateTime) -> NaiveDateTime {
+    Local
+        .from_local_datetime(&local)
+        .single()
+        .or_else(|| Local.from_local_datetime(&local).earliest())
+        .map(|at| at.naive_utc())
+        .unwrap_or(local)
+}
+
+fn utc_start_of(date: NaiveDate) -> String {
+    crate::core::day_window(date).0
+}
+
+fn utc_end_of(date: NaiveDate) -> String {
+    crate::core::day_window(date).1
 }
 
 pub fn today_start() -> String {
-    format!("{}T00:00:00", Local::now().format("%Y-%m-%d"))
+    utc_start_of(Local::now().date_naive())
 }
 
 pub fn today_end() -> String {
-    format!("{}T23:59:59", Local::now().format("%Y-%m-%d"))
+    utc_end_of(Local::now().date_naive())
 }
 
-pub fn week_start() -> String {
+fn week_start_date_naive() -> NaiveDate {
     let now = Local::now();
-    let dow = now.weekday().num_days_from_sunday() as i64;
-    let date = now.date_naive() - Duration::days(dow);
-    format!("{}T00:00:00", date.format("%Y-%m-%d"))
+    now.date_naive() - Duration::days(now.weekday().num_days_from_sunday() as i64)
+}
+
+/// The first moment of the local week (Sunday) as a UTC instant.
+pub fn week_start() -> String {
+    utc_start_of(week_start_date_naive())
+}
+
+/// The local date the week starts on, for the day strip in the dashboard.
+pub fn week_start_date() -> String {
+    week_start_date_naive().format("%Y-%m-%d").to_string()
+}
+
+/// Where today sits in its month: the day number (from 1) and how many days the month has.
+/// The budget forecast divides by these, so a projection is "per calendar day", not "per
+/// logged-in day".
+pub fn month_progress() -> (u32, u32) {
+    let now = Local::now();
+    let (year, month) = if now.month() == 12 {
+        (now.year() + 1, 1)
+    } else {
+        (now.year(), now.month() + 1)
+    };
+    let first_next = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(now.date_naive());
+    let days = (first_next - Duration::days(1)).day();
+    (now.day(), days)
 }
 
 pub fn month_start() -> String {
     let now = Local::now();
-    format!("{}-{:02}-01T00:00:00", now.year(), now.month())
+    utc_start_of(NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap_or(now.date_naive()))
+}
+
+/// A local date (`2026-11-29`) as the UTC instant its first second begins at.
+pub fn range_start(date: &str) -> String {
+    match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(day) => utc_start_of(day),
+        Err(_) => date.to_string(),
+    }
+}
+
+/// A local date as the UTC instant its last second ends at.
+pub fn range_end(date: &str) -> String {
+    match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(day) => utc_end_of(day),
+        Err(_) => date.to_string(),
+    }
 }
 
 pub fn add_days(date: &str, days: i64) -> String {
@@ -88,8 +164,26 @@ pub fn add_days(date: &str, days: i64) -> String {
     (d + Duration::days(days)).format("%Y-%m-%d").to_string()
 }
 
+/// Parses a stored timestamp into the UTC instant it names.
+///
+/// Rows written before version 7 hold a local wall-clock reading without a suffix; those are
+/// read as local time so an old database keeps its meaning after the upgrade.
 pub fn parse_local(value: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok()
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(at) = DateTime::parse_from_rfc3339(raw) {
+        return Some(at.naive_utc());
+    }
+    let as_utc = raw.ends_with('Z');
+    let body = raw.trim_end_matches('Z');
+    for format in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(body, format) {
+            return Some(if as_utc { naive } else { local_to_utc(naive) });
+        }
+    }
+    None
 }
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -173,6 +267,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             3 => add_notification_profiles(conn)?,
             4 => add_entry_payment_link(conn)?,
             5 => add_entry_work_type_and_pause(conn)?,
+            6 => to_utc_timestamps(conn)?,
+            7 => add_expenses(conn)?,
+            8 => add_currency_columns(conn)?,
             // A version this build does not know cannot be migrated forward safely.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
@@ -462,6 +559,96 @@ fn add_entry_work_type_and_pause(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Version 7: every stored timestamp becomes a UTC instant with a trailing `Z`.
+///
+/// The rows written before this version are local wall-clock readings. They are re-read as
+/// local time in this machine's zone and written back as the UTC instant they named, so an
+/// entry that said "09:00" still happened at nine in the morning.
+fn to_utc_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for (table, column) in [
+        ("profiles", "created_at"),
+        ("clients", "created_at"),
+        ("projects", "created_at"),
+        ("entries", "started_at"),
+        ("entries", "ended_at"),
+        ("entries", "paused_at"),
+        ("entries", "created_at"),
+        ("payments", "paid_at"),
+        ("payments", "created_at"),
+        ("notifications", "created_at"),
+    ] {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+        ))?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for (rowid, value) in rows {
+            if value.trim().is_empty() || value.ends_with('Z') || value.contains('+') {
+                continue;
+            }
+            if let Ok(naive) = NaiveDateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M:%S") {
+                tx.execute(
+                    &format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"),
+                    params![format_stamp(local_to_utc(naive)), rowid],
+                )?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+/// Version 8: expenses, so the app can show profit and not only income.
+fn add_expenses(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS expenses (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL DEFAULT '',
+            project_id TEXT,
+            client_id TEXT,
+            category TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            amount_agorot INTEGER NOT NULL DEFAULT 0,
+            spent_at TEXT NOT NULL,
+            billable INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_expenses_profile_date ON expenses(profile_id, spent_at);
+        "#,
+    )
+}
+
+/// Version 9: a client can bill in its own currency, and a payment remembers the rate it was
+/// recorded at so a later rate change cannot rewrite an old total.
+fn add_currency_columns(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "ALTER TABLE clients ADD COLUMN currency TEXT NOT NULL DEFAULT ''",
+        [],
+    )?;
+    conn.execute(
+        "ALTER TABLE clients ADD COLUMN currency_rate REAL NOT NULL DEFAULT 1",
+        [],
+    )?;
+    conn.execute(
+        "ALTER TABLE payments ADD COLUMN rate_to_base REAL NOT NULL DEFAULT 1",
+        [],
+    )?;
+    conn.execute(
+        "ALTER TABLE payments ADD COLUMN base_amount_agorot INTEGER NOT NULL DEFAULT 0",
+        [],
+    )?;
+    // Every payment recorded before this version was already in the profile's currency.
+    conn.execute(
+        "UPDATE payments SET base_amount_agorot = amount_agorot WHERE base_amount_agorot = 0",
+        [],
+    )?;
+    Ok(())
+}
+
 fn seed(conn: &Connection) -> rusqlite::Result<()> {
     for (key, value) in DEFAULT_SETTINGS {
         conn.execute(
@@ -602,7 +789,7 @@ pub fn sync_active_entry(conn: &Connection) {
             return;
         }
         let elapsed = parse_local(&started_at)
-            .map(|start| (Local::now().naive_local() - start).num_seconds().max(0))
+            .map(|start| (now_utc() - start).num_seconds().max(0))
             .unwrap_or(0);
         // Suspended or idle time is kept out of the clock, not just out of the price: the
         // duration the user sees is the time actually worked.
@@ -695,7 +882,7 @@ pub fn manual_resume(conn: &Connection) -> Option<i64> {
 
     let (id, paused_at, paused) = active?;
     let extra = parse_local(&paused_at)
-        .map(|at| (Local::now().naive_local() - at).num_seconds().max(0))
+        .map(|at| (now_utc() - at).num_seconds().max(0))
         .unwrap_or(0);
     let paused = paused + extra;
     conn.execute(
@@ -746,7 +933,7 @@ pub fn auto_close_stale(conn: &Connection) {
 
     if let Some((id, started_at, rate_agorot, profile_id, paused, paused_at)) = stale {
         if let Some(start) = parse_local(&started_at) {
-            let elapsed = (Local::now().naive_local() - start).num_seconds();
+            let elapsed = (now_utc() - start).num_seconds();
             if elapsed > limit * 3600 {
                 let end = start + Duration::seconds(limit * 3600);
                 // The limit is wall clock, so suspended time inside it is not charged — and a
@@ -754,13 +941,13 @@ pub fn auto_close_stale(conn: &Connection) {
                 let open_pause = paused_at
                     .as_deref()
                     .and_then(parse_local)
-                    .map(|at| (Local::now().naive_local() - at).num_seconds().max(0))
+                    .map(|at| (now_utc() - at).num_seconds().max(0))
                     .unwrap_or(0);
                 let seconds = worked_seconds(limit * 3600, paused + open_pause);
                 let amount = amount_agorot(seconds, rate_agorot);
                 let _ = conn.execute(
                     "UPDATE entries SET ended_at = ?1, duration_sec = ?2, amount_agorot = ?3 WHERE id = ?4",
-                    params![end.format("%Y-%m-%dT%H:%M:%S").to_string(), seconds, amount, id],
+                    params![format_stamp(end), seconds, amount, id],
                 );
                 let _ = push_notification(
                     conn,
@@ -844,10 +1031,109 @@ pub struct PaymentDraft<'a> {
     pub client_id: Option<&'a str>,
     pub project_id: Option<&'a str>,
     pub amount: f64,
+    pub currency: &'a str,
+    pub rate_to_base: f64,
     pub method: &'a str,
     pub note: &'a str,
     pub paid_at: &'a str,
     pub mark_entries_paid: bool,
+}
+
+/// What the expense form supplied.
+pub struct ExpenseDraft<'a> {
+    pub project_id: Option<&'a str>,
+    pub client_id: Option<&'a str>,
+    pub category: &'a str,
+    pub description: &'a str,
+    pub amount: f64,
+    pub spent_at: &'a str,
+}
+
+/// Creates or updates an expense and returns its id.
+///
+/// Expenses are money that went out, so they are subtracted from income rather than billed:
+/// marking one billable only says it can be re-charged to a client later.
+pub fn save_expense(
+    conn: &Connection,
+    profile_id: &str,
+    expense_id: Option<&str>,
+    draft: &ExpenseDraft,
+) -> Result<String, String> {
+    let amount_agorot = to_agorot(draft.amount);
+    if amount_agorot <= 0 {
+        return Err("יש להזין סכום חיובי".into());
+    }
+    let spent = parse_local(draft.spent_at).ok_or("תאריך ההוצאה אינו תקין")?;
+    let spent_at = format_stamp(spent);
+    let id = expense_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expenses WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+
+    if exists > 0 {
+        conn.execute(
+            "UPDATE expenses SET project_id = ?1, client_id = ?2, category = ?3,
+                description = ?4, amount_agorot = ?5, spent_at = ?6
+             WHERE id = ?7 AND profile_id = ?8",
+            params![
+                draft.project_id,
+                draft.client_id,
+                draft.category.trim(),
+                draft.description.trim(),
+                amount_agorot,
+                spent_at,
+                id,
+                profile_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "INSERT INTO expenses (id, profile_id, project_id, client_id, category, description,
+                amount_agorot, spent_at, billable, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+            params![
+                id,
+                profile_id,
+                draft.project_id,
+                draft.client_id,
+                draft.category.trim(),
+                draft.description.trim(),
+                amount_agorot,
+                spent_at,
+                now_str()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(id)
+}
+
+pub fn delete_expense(conn: &Connection, profile_id: &str, id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM expenses WHERE id = ?1 AND profile_id = ?2",
+        params![id, profile_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Every expense of the profile whose local day falls in `[from, to)`.
+pub fn expense_total(conn: &Connection, profile_id: &str, from_utc: &str, to_utc: &str) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(SUM(amount_agorot),0) FROM expenses
+         WHERE profile_id = ?1 AND spent_at >= ?2 AND spent_at <= ?3",
+        params![profile_id, from_utc, to_utc],
+        |row| row.get(0),
+    )
+    .unwrap_or(0)
 }
 
 /// Records a payment and settles the entries it covers.
@@ -869,6 +1155,23 @@ pub fn save_payment(
     if amount_agorot <= 0 {
         return Err("יש להזין סכום חיובי".into());
     }
+    let rate = if draft.rate_to_base.is_finite() && draft.rate_to_base > 0.0 {
+        draft.rate_to_base
+    } else {
+        1.0
+    };
+    let currency = {
+        let chosen = draft.currency.trim();
+        if chosen.is_empty() {
+            profile_currency(conn, profile_id)
+        } else {
+            chosen.to_string()
+        }
+    };
+    // Everything downstream — totals, settlement, the ledger — works in the profile's
+    // currency, so the converted amount is stored instead of being recomputed from a rate
+    // that may have changed since.
+    let base_agorot = crate::core::converted_agorot(amount_agorot, rate);
 
     let exists: i64 = conn
         .query_row(
@@ -880,12 +1183,16 @@ pub fn save_payment(
     if exists > 0 {
         conn.execute(
             "UPDATE payments SET client_id = ?1, project_id = ?2, amount_agorot = ?3,
-                method = ?4, note = ?5, paid_at = ?6
-             WHERE id = ?7 AND profile_id = ?8",
+                currency = ?4, rate_to_base = ?5, base_amount_agorot = ?6,
+                method = ?7, note = ?8, paid_at = ?9
+             WHERE id = ?10 AND profile_id = ?11",
             params![
                 draft.client_id,
                 draft.project_id,
                 amount_agorot,
+                currency,
+                rate,
+                base_agorot,
                 draft.method,
                 draft.note,
                 draft.paid_at,
@@ -897,15 +1204,17 @@ pub fn save_payment(
     } else {
         conn.execute(
             "INSERT INTO payments (id, profile_id, client_id, project_id, amount_agorot,
-                currency, method, note, paid_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                currency, rate_to_base, base_amount_agorot, method, note, paid_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 payment_id,
                 profile_id,
                 draft.client_id,
                 draft.project_id,
                 amount_agorot,
-                profile_currency(conn, profile_id),
+                currency,
+                rate,
+                base_agorot,
                 draft.method,
                 draft.note,
                 draft.paid_at,
@@ -924,8 +1233,10 @@ pub fn save_payment(
     .map_err(|e| e.to_string())?;
 
     if draft.mark_entries_paid {
-        let settled = settle_entries(conn, profile_id, payment_id, draft, amount_agorot)?;
-        return Ok((settled, amount_agorot - settled));
+        // Entries are priced in the profile's currency, so the settlement spends the
+        // converted amount, not the foreign number the user typed.
+        let settled = settle_entries(conn, profile_id, payment_id, draft, base_agorot)?;
+        return Ok((settled, base_agorot - settled));
     }
     Ok((0, 0))
 }
@@ -1002,6 +1313,10 @@ pub fn overlapping_entries(
     start: &str,
     end: &str,
 ) -> i64 {
+    // The caller may hand over a local wall-clock reading from a form or a CSV row; the
+    // comparison happens on stored, normalised UTC stamps so the two cannot drift apart.
+    let start = parse_local(start).map(format_stamp).unwrap_or_else(|| start.to_string());
+    let end = parse_local(end).map(format_stamp).unwrap_or_else(|| end.to_string());
     conn.query_row(
         "SELECT COUNT(*) FROM entries
          WHERE profile_id = ?1 AND id <> ?2
@@ -1082,9 +1397,7 @@ pub fn insert_test_running_entry(
     seconds_ago: i64,
     rate_agorot: i64,
 ) {
-    let started_at = (Local::now().naive_local() - Duration::seconds(seconds_ago))
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let started_at = format_stamp(now_utc() - Duration::seconds(seconds_ago));
     conn.execute(
         "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
             ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
@@ -1283,8 +1596,10 @@ pub fn import_entries_csv(
             report.skipped += 1;
             continue;
         }
-        let started_at = began.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let ended_at = ended.format("%Y-%m-%dT%H:%M:%S").to_string();
+        // A CSV row says "nine in the morning where the user is"; the database stores the
+        // instant that was, so a re-import compares like with like.
+        let started_at = format_stamp(local_to_utc(began));
+        let ended_at = format_stamp(local_to_utc(ended));
         if overlapping_entries(&tx, profile_id, None, &started_at, &ended_at) > 0 {
             report.skipped += 1;
             continue;
@@ -1702,6 +2017,8 @@ mod tests {
             client_id: client,
             project_id: None,
             amount,
+            currency: "",
+            rate_to_base: 1.0,
             method: "bank",
             note: "",
             paid_at: "2026-11-10T10:00:00",
@@ -1901,18 +2218,18 @@ mod tests {
         conn.execute(
             "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
                 ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
-             VALUES ('e1', ?1, NULL, NULL, '', '2026-11-01T09:00:00', '2026-11-01T10:00:00',
-                3600, 10000, 10000, 1, 0, '2026-11-01T09:00:00')",
+             VALUES ('e1', ?1, NULL, NULL, '', '2026-11-01T09:00:00Z', '2026-11-01T10:00:00Z',
+                3600, 10000, 10000, 1, 0, '2026-11-01T09:00:00Z')",
             params![profile],
         )
         .expect("entry");
 
         assert_eq!(
-            overlapping_entries(&conn, &profile, None, "2026-11-01T09:30:00", "2026-11-01T09:45:00"),
+            overlapping_entries(&conn, &profile, None, "2026-11-01T09:30:00Z", "2026-11-01T09:45:00Z"),
             1
         );
         assert_eq!(
-            overlapping_entries(&conn, &profile, None, "2026-11-01T10:00:00", "2026-11-01T11:00:00"),
+            overlapping_entries(&conn, &profile, None, "2026-11-01T10:00:00Z", "2026-11-01T11:00:00Z"),
             0,
             "back-to-back entries share an edge, not time"
         );
@@ -1921,8 +2238,8 @@ mod tests {
                 &conn,
                 &profile,
                 Some("e1"),
-                "2026-11-01T09:30:00",
-                "2026-11-01T09:45:00"
+                "2026-11-01T09:30:00Z",
+                "2026-11-01T09:45:00Z"
             ),
             0,
             "an entry does not overlap itself while being edited"

@@ -42,15 +42,16 @@ pub fn export_json(conn: &Connection) -> Result<String, String> {
 
     let payload = json!({
         "app": "WorkTime",
-        "schema": 2,
+        "schema": 3,
         "exportedAt": crate::db::now_str(),
         "data": {
             // Money leaves as whole agorot, under the same key names the old backups used.
             "profiles": dump(conn, "SELECT id, name, hourly_rate_agorot AS hourly_rate, currency, color, is_active, created_at FROM profiles")?,
-            "clients": dump(conn, "SELECT id, profile_id, name, contact, email, phone, address, notes, hourly_rate_agorot AS hourly_rate, archived, created_at FROM clients")?,
+            "clients": dump(conn, "SELECT id, profile_id, name, contact, email, phone, address, notes, hourly_rate_agorot AS hourly_rate, currency, currency_rate, archived, created_at FROM clients")?,
             "projects": dump(conn, "SELECT id, profile_id, client_id, name, description, status, hourly_rate_agorot AS hourly_rate, budget_agorot AS budget, color, archived, created_at FROM projects")?,
             "entries": dump(conn, "SELECT id, profile_id, project_id, client_id, description, started_at, ended_at, duration_sec, rate_agorot AS rate, amount_agorot AS amount, billable, paid, paused_sec, paused_at, tag, payment_id, created_at FROM entries")?,
-            "payments": dump(conn, "SELECT id, profile_id, client_id, project_id, amount_agorot AS amount, currency, method, note, paid_at, created_at FROM payments")?,
+            "payments": dump(conn, "SELECT id, profile_id, client_id, project_id, amount_agorot AS amount, currency, rate_to_base, base_amount_agorot AS base_amount, method, note, paid_at, created_at FROM payments")?,
+            "expenses": dump(conn, "SELECT id, profile_id, project_id, client_id, category, description, amount_agorot AS amount, spent_at, billable, created_at FROM expenses")?,
             "notifications": dump(conn, "SELECT id, profile_id, title, body, kind, created_at, read FROM notifications")?,
             "settings": settings,
         }
@@ -108,6 +109,24 @@ fn integer(row: &Value, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// A timestamp as a stored UTC stamp.
+///
+/// Backups written before schema 3 hold local wall-clock readings; they are read as the
+/// local time they named and written back as UTC, exactly like the database upgrade does.
+fn stamp(row: &Value, key: &str) -> String {
+    let raw = text(row, key);
+    crate::db::parse_local(&raw)
+        .map(crate::db::format_stamp)
+        .unwrap_or(raw)
+}
+
+fn real(row: &Value, key: &str, fallback: f64) -> f64 {
+    row.get(key)
+        .and_then(|value| value.as_f64().or_else(|| value.as_i64().map(|v| v as f64)))
+        .filter(|value| value.is_finite())
+        .unwrap_or(fallback)
+}
+
 fn array<'a>(payload: &'a Value, key: &str) -> &'a [Value] {
     payload
         .get("data")
@@ -131,7 +150,7 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute_batch(
-        "DELETE FROM entries; DELETE FROM payments; DELETE FROM projects; DELETE FROM clients; DELETE FROM notifications; DELETE FROM profiles;",
+        "DELETE FROM entries; DELETE FROM payments; DELETE FROM expenses; DELETE FROM projects; DELETE FROM clients; DELETE FROM notifications; DELETE FROM profiles;",
     )
     .map_err(|e| e.to_string())?;
 
@@ -146,7 +165,7 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
                 text(row, "currency"),
                 text(row, "color"),
                 integer(row, "is_active"),
-                text(row, "created_at")
+                stamp(row, "created_at")
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -154,8 +173,8 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
 
     for row in array(&payload, "clients") {
         tx.execute(
-            "INSERT INTO clients (id, profile_id, name, contact, email, phone, address, notes, hourly_rate_agorot, archived, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO clients (id, profile_id, name, contact, email, phone, address, notes, hourly_rate_agorot, archived, created_at, currency, currency_rate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 text(row, "id"),
                 text(row, "profile_id"),
@@ -167,7 +186,9 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
                 text(row, "notes"),
                 optional_agorot(row, "hourly_rate", schema),
                 integer(row, "archived"),
-                text(row, "created_at")
+                stamp(row, "created_at"),
+                text(row, "currency"),
+                real(row, "currency_rate", 1.0)
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -188,7 +209,7 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
                 optional_agorot(row, "budget", schema),
                 text(row, "color"),
                 integer(row, "archived"),
-                text(row, "created_at")
+                stamp(row, "created_at")
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -204,38 +225,76 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
                 optional_text(row, "project_id"),
                 optional_text(row, "client_id"),
                 text(row, "description"),
-                text(row, "started_at"),
-                optional_text(row, "ended_at"),
+                stamp(row, "started_at"),
+                optional_text(row, "ended_at").map(|value| {
+                    crate::db::parse_local(&value)
+                        .map(crate::db::format_stamp)
+                        .unwrap_or(value)
+                }),
                 integer(row, "duration_sec"),
                 agorot(row, "rate", schema),
                 agorot(row, "amount", schema),
                 integer(row, "billable"),
                 integer(row, "paid"),
                 integer(row, "paused_sec"),
-                optional_text(row, "paused_at"),
+                optional_text(row, "paused_at").map(|value| {
+                    crate::db::parse_local(&value)
+                        .map(crate::db::format_stamp)
+                        .unwrap_or(value)
+                }),
                 text(row, "tag"),
                 optional_text(row, "payment_id"),
-                text(row, "created_at")
+                stamp(row, "created_at")
             ],
         )
         .map_err(|e| e.to_string())?;
     }
 
     for row in array(&payload, "payments") {
+        let amount = agorot(row, "amount", schema);
+        let rate = real(row, "rate_to_base", 1.0).max(0.0);
+        // Older backups have no converted amount, so it is derived once from the rate that
+        // came with the payment — not from today's rate, which may be different.
+        let base = match row.get("base_amount") {
+            Some(_) => agorot(row, "base_amount", schema),
+            None => crate::core::converted_agorot(amount, rate),
+        };
         tx.execute(
-            "INSERT INTO payments (id, profile_id, client_id, project_id, amount_agorot, currency, method, note, paid_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO payments (id, profile_id, client_id, project_id, amount_agorot, currency, rate_to_base, base_amount_agorot, method, note, paid_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 text(row, "id"),
                 text(row, "profile_id"),
                 optional_text(row, "client_id"),
                 optional_text(row, "project_id"),
-                agorot(row, "amount", schema),
+                amount,
                 text(row, "currency"),
+                rate,
+                base,
                 text(row, "method"),
                 text(row, "note"),
-                text(row, "paid_at"),
-                text(row, "created_at")
+                stamp(row, "paid_at"),
+                stamp(row, "created_at")
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    for row in array(&payload, "expenses") {
+        tx.execute(
+            "INSERT INTO expenses (id, profile_id, project_id, client_id, category, description, amount_agorot, spent_at, billable, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                text(row, "id"),
+                text(row, "profile_id"),
+                optional_text(row, "project_id"),
+                optional_text(row, "client_id"),
+                text(row, "category"),
+                text(row, "description"),
+                agorot(row, "amount", schema),
+                stamp(row, "spent_at"),
+                integer(row, "billable"),
+                stamp(row, "created_at")
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -251,7 +310,7 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
                 text(row, "title"),
                 text(row, "body"),
                 text(row, "kind"),
-                text(row, "created_at"),
+                stamp(row, "created_at"),
                 integer(row, "read")
             ],
         )
@@ -371,7 +430,7 @@ mod tests {
             .expect("entry");
         let json = export_json(&source).expect("export");
         let payload: Value = serde_json::from_str(&json).expect("json");
-        assert_eq!(payload.get("schema").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(payload.get("schema").and_then(|v| v.as_i64()), Some(3));
 
         let mut restored = crate::db::test_connection();
         import_json(&mut restored, &json).expect("import");

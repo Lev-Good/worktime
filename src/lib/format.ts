@@ -45,21 +45,45 @@ export function fmtHours(totalSeconds: number, digits = 1): string {
   return (Math.max(0, totalSeconds) / 3600).toFixed(digits);
 }
 
+/**
+ * Reads a stored timestamp as the instant it names.
+ *
+ * Everything the backend stores is UTC with a trailing `Z`; a value without a zone is read
+ * as UTC too, because that is what the database has held since schema version 7. Only the
+ * display is local, so the same record looks right in any timezone.
+ */
+export function parseStamp(value: string | null | undefined): Date | null {
+  if (!value) return null;
+  const text = value.trim().replace(" ", "T");
+  if (!text) return null;
+  const withZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text}Z`;
+  const date = new Date(withZone);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
 export function fmtDate(value: string | null | undefined): string {
-  if (!value) return "—";
-  const date = value.slice(0, 10).split("-");
-  if (date.length !== 3) return value;
-  return `${date[2]}/${date[1]}/${date[0]}`;
+  const date = parseStamp(value);
+  if (!date) return value ? value.slice(0, 10) : "—";
+  return `${pad2(date.getDate())}/${pad2(date.getMonth() + 1)}/${date.getFullYear()}`;
 }
 
 export function fmtTime(value: string | null | undefined): string {
-  if (!value) return "—";
-  return value.slice(11, 16);
+  const date = parseStamp(value);
+  if (!date) return "—";
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
 export function fmtDateTime(value: string | null | undefined): string {
   if (!value) return "—";
   return `${fmtDate(value)} · ${fmtTime(value)}`;
+}
+
+/** The local date an instant fell on, for grouping and "today/אתמול" labels. */
+export function localDateOf(value: string | null | undefined): string {
+  const date = parseStamp(value);
+  return date ? toISODate(date) : (value ?? "").slice(0, 10);
 }
 
 export function fmtDayName(value: string): string {
@@ -97,8 +121,11 @@ export function shiftDays(iso: string, days: number): string {
   return toISODate(date);
 }
 
+/// A stored UTC stamp as the local `datetime-local` value the entry form edits.
 export function toInputDateTime(iso: string): string {
-  return iso ? iso.slice(0, 16) : "";
+  const date = parseStamp(iso);
+  if (!date) return "";
+  return `${toISODate(date)}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
 export function nowInputDateTime(): string {
@@ -107,17 +134,27 @@ export function nowInputDateTime(): string {
   return `${toISODate(now)}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
 }
 
+/**
+ * A value typed into a local date-time field, as the UTC stamp the database stores.
+ *
+ * Doing the conversion here is what makes the two DST weekends of the year behave: the form
+ * means "nine in the morning where I am", and that is a different instant in March and in
+ * October, so the offset has to come from the date itself and not from a fixed rule.
+ */
 export function normalizeDateTime(value: string): string {
   if (!value) return "";
-  return `${value.slice(0, 16).replace(" ", "T")}:00`;
+  const local = value.slice(0, 16).replace(" ", "T");
+  const date = new Date(`${local}:00`);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.toISOString().slice(0, 19)}Z`;
 }
 
 export function relativeDay(value: string): string {
   const today = todayISO();
-  const day = value.slice(0, 10);
+  const day = localDateOf(value);
   if (day === today) return "היום";
   if (day === shiftDays(today, -1)) return "אתמול";
-  return fmtDate(day);
+  return fmtDate(`${day}T12:00:00`);
 }
 
 export function clampNumber(value: string, fallback: number): number {

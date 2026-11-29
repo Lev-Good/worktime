@@ -4,7 +4,7 @@ import { useApp } from "../lib/store";
 import type { Payment, PaymentInput } from "../lib/types";
 import { Badge, Button, Card, Empty, Field, IconButton, Input, Modal, Select, Stat, Textarea, Toggle } from "../components/ui";
 import { Icon } from "../components/Icon";
-import { fmtDate, fmtHM, fmtMoney, nowInputDateTime, normalizeDateTime, todayISO } from "../lib/format";
+import { CURRENCY_OPTIONS, fmtDate, fmtHM, fmtMoney, nowInputDateTime, normalizeDateTime, todayISO } from "../lib/format";
 
 const METHODS = [
   { value: "bank", label: "העברה בנקאית" },
@@ -38,8 +38,10 @@ export default function Payments() {
 
   const month = todayISO().slice(0, 7);
   const thisMonth = items.filter((payment) => payment.paidAt.slice(0, 7) === month);
-  const total = items.reduce((sum, payment) => sum + payment.amount, 0);
-  const monthTotal = thisMonth.reduce((sum, payment) => sum + payment.amount, 0);
+  // Every total is in the profile's currency: a payment in dollars is added as what it was
+  // worth at the rate recorded with it, not as the digits the client typed.
+  const total = items.reduce((sum, payment) => sum + payment.baseAmount, 0);
+  const monthTotal = thisMonth.reduce((sum, payment) => sum + payment.baseAmount, 0);
   const unpaidByClient = useMemo(
     () => clients.filter((client) => client.unpaidAmount > 0).sort((a, b) => b.unpaidAmount - a.unpaidAmount),
     [clients]
@@ -116,6 +118,8 @@ export default function Payments() {
         clientId: deleted.clientId,
         projectId: deleted.projectId,
         amount: deleted.amount,
+        currency: deleted.currency,
+        rateToBase: deleted.rateToBase,
         method: deleted.method,
         note: deleted.note,
         paidAt: deleted.paidAt,
@@ -138,17 +142,21 @@ export default function Payments() {
     }
   };
 
-  const openNew = (clientId?: string) =>
+  const openNew = (clientId?: string) => {
+    const client = clients.find((item) => item.id === clientId);
     setDraft({
       id: null,
       clientId: clientId ?? null,
       projectId: null,
       amount: 0,
+      currency: client?.currency || activeCurrency,
+      rateToBase: client?.currencyRate || 1,
       method: "bank",
       note: "",
       paidAt: nowInputDateTime(),
       markEntriesPaid: Boolean(clientId),
     });
+  };
 
   return (
     <div className="page">
@@ -233,7 +241,14 @@ export default function Payments() {
                         </div>
                       </td>
                       <td>{methodLabel(payment.method)}</td>
-                      <td className="num strong">{fmtMoney(payment.amount, payment.currency)}</td>
+                      <td className="num strong">
+                        {fmtMoney(payment.amount, payment.currency)}
+                        {payment.currency !== activeCurrency && (
+                          <span className="muted small" style={{ display: "block" }}>
+                            = {fmtMoney(payment.baseAmount, activeCurrency)}
+                          </span>
+                        )}
+                      </td>
                       <td>
                         <div className="row-actions">
                           <IconButton icon="trash" label="מחיקה" onClick={() => void remove(payment)} />
@@ -311,7 +326,15 @@ export default function Payments() {
                 value={draft.clientId ?? ""}
                 placeholder="ללא לקוח"
                 options={clients.map((client) => ({ value: client.id, label: client.name }))}
-                onChange={(event) => setDraft({ ...draft, clientId: event.target.value || null })}
+                onChange={(event) => {
+                  const client = clients.find((item) => item.id === event.target.value);
+                  setDraft({
+                    ...draft,
+                    clientId: event.target.value || null,
+                    currency: client?.currency || activeCurrency,
+                    rateToBase: client?.currencyRate || 1,
+                  });
+                }}
               />
             </Field>
             <Field label="פרויקט">
@@ -324,7 +347,7 @@ export default function Payments() {
                 onChange={(event) => setDraft({ ...draft, projectId: event.target.value || null })}
               />
             </Field>
-            <Field label={`סכום (${activeCurrency})`}>
+            <Field label={`סכום (${draft.currency || activeCurrency})`}>
               <Input
                 type="number"
                 min={0}
@@ -334,6 +357,29 @@ export default function Payments() {
                 onChange={(event) => setDraft({ ...draft, amount: Number(event.target.value) })}
               />
             </Field>
+            <Field label="מטבע">
+              <Select
+                value={draft.currency || activeCurrency}
+                options={CURRENCY_OPTIONS}
+                onChange={(event) => setDraft({ ...draft, currency: event.target.value, rateToBase: 1 })}
+              />
+            </Field>
+            {(draft.currency || activeCurrency) !== activeCurrency && (
+              <Field
+                label={`שער המרה (1 ${draft.currency} = ? ${activeCurrency})`}
+                hint="נשמר עם התשלום; הסכום מומר פעם אחת ולא מחושב מחדש"
+              >
+                <Input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={draft.rateToBase ?? 1}
+                  onChange={(event) =>
+                    setDraft({ ...draft, rateToBase: Number(event.target.value) || 0 })
+                  }
+                />
+              </Field>
+            )}
             <Field label="אמצעי תשלום">
               <Select
                 value={draft.method}

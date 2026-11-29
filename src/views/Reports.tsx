@@ -146,6 +146,32 @@ export default function Reports() {
         />
       </div>
 
+      <div className="grid grid-4">
+        <Stat
+          label="הוצאות בטווח"
+          value={fmtMoney(report?.totalExpenses ?? 0, currency)}
+          sub="ניהול ההוצאות"
+          tone="warn"
+        />
+        <Stat
+          label="רווח"
+          value={fmtMoney(report?.profit ?? 0, currency)}
+          sub="הכנסות פחות הוצאות"
+          tone="ok"
+        />
+        <Stat label="סה״כ הכנסות" value={fmtMoney(report?.totalEarnings ?? 0, currency)} />
+        <Stat
+          label="נטו לשעה"
+          value={fmtMoney(
+            report && report.totalSeconds > 0
+              ? report.profit / (report.totalSeconds / 3600)
+              : 0,
+            currency
+          )}
+          sub="רווח לחלק משעת עבודה"
+        />
+      </div>
+
       <Card
         title="פילוח"
         subtitle="בחרו חתך כדי לראות איפה הזמן והכסף נמצאים"

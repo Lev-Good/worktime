@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { useApp } from "../lib/store";
 import type { Client, ClientInput } from "../lib/types";
-import { Badge, Button, Card, Empty, Field, IconButton, Input, Modal, Textarea } from "../components/ui";
+import { Badge, Button, Card, Empty, Field, IconButton, Input, Modal, Select, Textarea } from "../components/ui";
 import { Icon } from "../components/Icon";
-import { fmtHM, fmtMoney } from "../lib/format";
+import { CURRENCY_OPTIONS, fmtHM, fmtMoney } from "../lib/format";
 
 const EMPTY: ClientInput = {
   id: null,
@@ -15,6 +15,8 @@ const EMPTY: ClientInput = {
   address: "",
   notes: "",
   hourlyRate: null,
+  currency: "",
+  currencyRate: 1,
   archived: false,
 };
 
@@ -158,6 +160,14 @@ export default function Clients() {
                   <dd>
                     {client.hourlyRate ? `${fmtMoney(client.hourlyRate, currency)}/שעה` : "לפי הפרופיל"}
                   </dd>
+                  {client.currency && client.currency !== currency && (
+                    <>
+                      <dt>מטבע חיוב</dt>
+                      <dd>
+                        {client.currency} · {client.currencyRate} × {currency}
+                      </dd>
+                    </>
+                  )}
                 </div>
 
                 <div className="row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
@@ -174,6 +184,8 @@ export default function Clients() {
                         address: client.address,
                         notes: client.notes,
                         hourlyRate: client.hourlyRate,
+                        currency: client.currency,
+                        currencyRate: client.currencyRate,
                         archived: client.archived,
                       })
                     }
@@ -243,6 +255,28 @@ export default function Clients() {
                     ...draft,
                     hourlyRate: event.target.value === "" ? null : Number(event.target.value),
                   })
+                }
+              />
+            </Field>
+            <Field label="מטבע חיוב" hint="ריק = המטבע של הפרופיל">
+              <Select
+                value={draft.currency}
+                options={[{ value: "", label: `לפי הפרופיל (${currency})` }, ...CURRENCY_OPTIONS]}
+                onChange={(event) => setDraft({ ...draft, currency: event.target.value })}
+              />
+            </Field>
+            <Field
+              label={`שער המרה (1 ${draft.currency || currency} = ? ${currency})`}
+              hint="השער נשמר על התשלום עצמו, כך ששינוי עתידי לא משנה סכומים ישנים"
+            >
+              <Input
+                type="number"
+                min={0}
+                step="0.01"
+                value={draft.currencyRate || ""}
+                disabled={!draft.currency || draft.currency === currency}
+                onChange={(event) =>
+                  setDraft({ ...draft, currencyRate: Number(event.target.value) || 0 })
                 }
               />
             </Field>

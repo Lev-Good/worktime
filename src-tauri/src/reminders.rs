@@ -186,6 +186,49 @@ pub fn check(app: &AppHandle) {
                 }
             }
         }
+
+        // The 80%/100% notices arrive when the budget is already almost gone. A projection
+        // says "at this pace it runs out in four days" while there is still a choice to make.
+        if pending.is_none() {
+            let (day, days) = db::month_progress();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT p.id, p.name, p.budget_agorot,
+                        COALESCE((SELECT SUM(e.amount_agorot) FROM entries e
+                                  WHERE e.project_id = p.id AND e.billable = 1
+                                    AND e.started_at BETWEEN ?2 AND ?3),0)
+                 FROM projects p
+                 WHERE p.profile_id = ?1 AND p.budget_agorot > 0 AND p.archived = 0",
+            ) {
+                let rows: Vec<(String, String, i64, i64)> = stmt
+                    .query_map(params![profile, db::month_start(), db::today_end()], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default();
+                for (project_id, name, budget, spent) in rows {
+                    let forecast = crate::core::budget_forecast(budget, spent, day, days);
+                    if forecast.state != crate::core::BudgetState::Watch {
+                        continue;
+                    }
+                    let key = format!("forecast:{project_id}");
+                    let last = *notices.get(&key).unwrap_or(&0);
+                    if now_ts - last < 24 * 3600 {
+                        continue;
+                    }
+                    notices.insert(key, now_ts);
+                    pending = Some((
+                        "התקציב עומד להיגמר".to_string(),
+                        format!(
+                            "{}: בקצב הנוכחי התקציב ייגמר בעוד {} ימים, לפני סוף החודש.",
+                            name,
+                            forecast.days_until_over.unwrap_or(0).max(1)
+                        ),
+                        "warning",
+                    ));
+                    break;
+                }
+            }
+        }
     }
 
     if let Some((title, body, kind)) = pending {

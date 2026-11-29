@@ -1,10 +1,12 @@
 mod backup;
 mod commands;
+mod core;
 mod db;
 mod gdrive;
 mod geometry;
 mod idle;
 mod models;
+mod password;
 mod reminders;
 mod tray;
 mod updates;
@@ -21,6 +23,9 @@ pub struct AppState {
     /// Last position the floating clock was dragged to, in logical pixels. Written to the
     /// settings by `flush_floating_position` instead of on every move event.
     pub floating_pos: Mutex<Option<(f64, f64)>>,
+    /// True while the app lock is up. Every data command refuses to run until the password
+    /// has been checked, so hiding the window is not the only thing protecting the data.
+    pub locked: Mutex<bool>,
 }
 
 const FLOATING_WIDTH: f64 = 252.0;
@@ -185,6 +190,22 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
+        // A local, rotating log file. It never leaves the machine on its own; the settings
+        // screen can bundle the last one with a diagnostics report when the user asks.
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .target(tauri_plugin_log::Target::new(
+                    tauri_plugin_log::TargetKind::Stdout,
+                ))
+                .target(tauri_plugin_log::Target::new(
+                    tauri_plugin_log::TargetKind::LogDir {
+                        file_name: Some("worktime".into()),
+                    },
+                ))
+                .level(log::LevelFilter::Info)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(7))
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -200,11 +221,22 @@ pub fn run() {
                 .map_err(|e| format!("database: {e}"))?;
 
             let floating_enabled = db::setting_bool(&connection, "floatingEnabled", false);
+            // The lock is up from the first frame, before any data command can be called.
+            let locked = db::setting_bool(&connection, "passwordEnabled", false)
+                && !db::setting_or(&connection, "passwordHash", "").is_empty();
+            log::info!(
+                target: "app",
+                "starting WorkTime {} (schema {}, locked: {})",
+                app.package_info().version,
+                db::SCHEMA_VERSION,
+                locked
+            );
             app.manage(AppState {
                 db: Mutex::new(connection),
                 notices: Mutex::new(HashMap::new()),
                 tray: Mutex::new(None),
                 floating_pos: Mutex::new(None),
+                locked: Mutex::new(locked),
             });
 
             tray::build(app.handle())?;
@@ -244,7 +276,7 @@ pub fn run() {
                         && match db::setting(&conn, "lastUpdateCheck") {
                             Some(value) => db::parse_local(&value)
                                 .map(|time| {
-                                    (chrono::Local::now().naive_local() - time).num_hours() >= 12
+                                    (chrono::Utc::now().naive_utc() - time).num_hours() >= 12
                                 })
                                 .unwrap_or(true),
                             None => true,
@@ -313,6 +345,18 @@ pub fn run() {
             commands::check_updates,
             commands::open_url,
             commands::backup_local,
+            commands::list_expenses,
+            commands::save_expense,
+            commands::delete_expense,
+            commands::budget_forecast,
+            commands::backup_health,
+            commands::lock_status,
+            commands::unlock,
+            commands::set_password,
+            commands::clear_password,
+            commands::frontend_log,
+            commands::open_logs,
+            commands::export_diagnostics,
             commands::notify,
             commands::quit_app,
             show_main,
