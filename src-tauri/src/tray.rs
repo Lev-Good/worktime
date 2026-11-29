@@ -8,9 +8,40 @@ use tauri::menu::{
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
+/// The tray items whose text or state changes while the app runs. Keeping them lets a
+/// refresh rewrite labels in place instead of tearing the icon and its menu down, which is
+/// what used to happen on every saved change and every command that saved one.
+#[derive(Clone)]
 pub struct TrayItems {
-    pub status: MenuItem<Wry>,
-    pub toggle: MenuItem<Wry>,
+    status: MenuItem<Wry>,
+    toggle: MenuItem<Wry>,
+    pause: MenuItem<Wry>,
+    continue_last: MenuItem<Wry>,
+    floating: CheckMenuItem<Wry>,
+    mute: CheckMenuItem<Wry>,
+    today: MenuItem<Wry>,
+    unpaid: MenuItem<Wry>,
+    /// Project submenu entries in menu order: a rename updates the label in place, and only a
+    /// project appearing, disappearing or moving forces a rebuild.
+    projects: Vec<(String, MenuItem<Wry>)>,
+    /// Profile submenu entries in menu order, for the same reason.
+    profiles: Vec<(String, CheckMenuItem<Wry>)>,
+}
+
+/// Everything the menu shows, read once so a rebuild and an in-place refresh can never
+/// disagree about what the tray should say.
+struct MenuData {
+    snapshot: TimerSnapshot,
+    floating_enabled: bool,
+    notifications_enabled: bool,
+    profiles: Vec<(String, String)>,
+    active_profile: String,
+    projects: Vec<(String, String)>,
+    today_seconds: i64,
+    today_earnings: i64,
+    unpaid: i64,
+    symbol: &'static str,
+    show_timer: bool,
 }
 
 pub fn currency_symbol(code: &str) -> &'static str {
@@ -63,9 +94,32 @@ fn toggle_label(running: bool) -> &'static str {
     }
 }
 
-pub fn build(app: &AppHandle) -> tauri::Result<()> {
-    let _ = app.remove_tray_by_id("main");
+fn pause_label(paused: bool) -> &'static str {
+    if paused {
+        "▶ המשך עבודה"
+    } else {
+        "⏸ הפסקה"
+    }
+}
 
+fn today_text(data: &MenuData) -> String {
+    format!(
+        "היום: {} שעות · {}{:.0}",
+        hours_label(data.today_seconds),
+        data.symbol,
+        db::to_shekels(data.today_earnings)
+    )
+}
+
+fn unpaid_text(data: &MenuData) -> String {
+    format!(
+        "ממתין לתשלום: {}{:.0}",
+        data.symbol,
+        db::to_shekels(data.unpaid)
+    )
+}
+
+fn menu_data(app: &AppHandle) -> MenuData {
     let state = app.state::<AppState>();
     let (
         snapshot,
@@ -83,7 +137,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let profile = db::active_profile_id(&conn);
         let mut profiles: Vec<(String, String)> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM profiles ORDER BY created_at ASC") {
+        if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM profiles ORDER BY created_at ASC")
+        {
             if let Ok(rows) = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             }) {
@@ -127,11 +182,65 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         )
     };
 
-    let symbol = currency_symbol(&currency);
+    MenuData {
+        snapshot,
+        floating_enabled,
+        notifications_enabled,
+        profiles,
+        active_profile,
+        projects,
+        today_seconds,
+        today_earnings,
+        unpaid,
+        symbol: currency_symbol(&currency),
+        show_timer,
+    }
+}
+
+/// Writes a label only when it differs, so a tick that changes nothing never touches the
+/// native menu (and never redraws a menu the user has open).
+fn set_text(item: &MenuItem<Wry>, text: &str) {
+    if item.text().map(|current| current != text).unwrap_or(true) {
+        let _ = item.set_text(text);
+    }
+}
+
+fn set_check_text(item: &CheckMenuItem<Wry>, text: &str) {
+    if item.text().map(|current| current != text).unwrap_or(true) {
+        let _ = item.set_text(text);
+    }
+}
+
+fn set_enabled(item: &MenuItem<Wry>, enabled: bool) {
+    if item
+        .is_enabled()
+        .map(|current| current != enabled)
+        .unwrap_or(true)
+    {
+        let _ = item.set_enabled(enabled);
+    }
+}
+
+fn set_checked(item: &CheckMenuItem<Wry>, checked: bool) {
+    if item
+        .is_checked()
+        .map(|current| current != checked)
+        .unwrap_or(true)
+    {
+        let _ = item.set_checked(checked);
+    }
+}
+
+pub fn build(app: &AppHandle) -> tauri::Result<()> {
+    let _ = app.remove_tray_by_id("main");
+
+    let data = menu_data(app);
+    let snapshot = &data.snapshot;
+
     let status = MenuItem::with_id(
         app,
         "status",
-        status_text(&snapshot, show_timer),
+        status_text(snapshot, data.show_timer),
         false,
         None::<&str>,
     )?;
@@ -145,7 +254,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let pause = MenuItem::with_id(
         app,
         "pause",
-        if snapshot.paused { "▶ המשך עבודה" } else { "⏸ הפסקה" },
+        pause_label(snapshot.paused),
         snapshot.running,
         None::<&str>,
     )?;
@@ -176,7 +285,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         "floating",
         "שעון צף על המסך",
         true,
-        floating_enabled,
+        data.floating_enabled,
         None::<&str>,
     )?;
     let mute_item = CheckMenuItem::with_id(
@@ -184,75 +293,57 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         "mute",
         "התראות",
         true,
-        notifications_enabled,
+        data.notifications_enabled,
         None::<&str>,
     )?;
 
-    let today_item = MenuItem::with_id(
-        app,
-        "sum_today",
-        format!(
-            "היום: {} שעות · {}{}",
-            hours_label(today_seconds),
-            symbol,
-            format!("{:.0}", db::to_shekels(today_earnings))
-        ),
-        false,
-        None::<&str>,
-    )?;
-    let unpaid_item = MenuItem::with_id(
-        app,
-        "sum_unpaid",
-        format!(
-            "ממתין לתשלום: {}{}",
-            symbol,
-            format!("{:.0}", db::to_shekels(unpaid))
-        ),
-        false,
-        None::<&str>,
-    )?;
+    let today_item = MenuItem::with_id(app, "sum_today", today_text(&data), false, None::<&str>)?;
+    let unpaid_item =
+        MenuItem::with_id(app, "sum_unpaid", unpaid_text(&data), false, None::<&str>)?;
 
-    let backup_item = MenuItem::with_id(app, "gdrive_backup", "גיבוי ל-Google Drive", true, None::<&str>)?;
-    let update_item = MenuItem::with_id(app, "check_updates", "בדוק עדכוני גרסה", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "יציאה", true, None::<&str>)?;
-
-    let mut project_items: Vec<MenuItem<Wry>> = Vec::new();
-    for (id, name) in &projects {
-        project_items.push(MenuItem::with_id(
-            app,
-            format!("proj:{id}"),
-            name,
-            true,
-            None::<&str>,
-        )?);
-    }
-    project_items.push(MenuItem::with_id(
+    let backup_item = MenuItem::with_id(
         app,
-        "nav:projects",
-        "פרויקט חדש…",
+        "gdrive_backup",
+        "גיבוי ל-Google Drive",
         true,
         None::<&str>,
-    )?);
-    let project_refs: Vec<&dyn IsMenuItem<Wry>> = project_items
+    )?;
+    let update_item =
+        MenuItem::with_id(app, "check_updates", "בדוק עדכוני גרסה", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "יציאה", true, None::<&str>)?;
+
+    let mut project_items: Vec<(String, MenuItem<Wry>)> = Vec::new();
+    for (id, name) in &data.projects {
+        project_items.push((
+            id.clone(),
+            MenuItem::with_id(app, format!("proj:{id}"), name, true, None::<&str>)?,
+        ));
+    }
+    let mut project_refs: Vec<&dyn IsMenuItem<Wry>> = project_items
         .iter()
-        .map(|item| item as &dyn IsMenuItem<Wry>)
+        .map(|(_, item)| item as &dyn IsMenuItem<Wry>)
         .collect();
+    let new_project = MenuItem::with_id(app, "nav:projects", "פרויקט חדש…", true, None::<&str>)?;
+    project_refs.push(&new_project);
     let projects_menu = Submenu::with_items(app, "התחל עבודה בפרויקט", true, &project_refs)?;
 
-    let mut profile_items: Vec<CheckMenuItem<Wry>> = Vec::new();
-    for (id, name) in &profiles {
-        profile_items.push(CheckMenuItem::with_id(
-            app,
-            format!("profile:{id}"),
-            name,
-            true,
-            *id == active_profile,
-            None::<&str>,
-        )?);
+    let mut profile_items: Vec<(String, CheckMenuItem<Wry>)> = Vec::new();
+    for (id, name) in &data.profiles {
+        profile_items.push((
+            id.clone(),
+            CheckMenuItem::with_id(
+                app,
+                format!("profile:{id}"),
+                name,
+                true,
+                *id == data.active_profile,
+                None::<&str>,
+            )?,
+        ));
     }
     let profile_refs: Vec<&dyn IsMenuItem<Wry>> = profile_items
         .iter()
-        .map(|item| item as &dyn IsMenuItem<Wry>)
+        .map(|(_, item)| item as &dyn IsMenuItem<Wry>)
         .collect();
     let profiles_menu = Submenu::with_items(app, "פרופיל פעיל", true, &profile_refs)?;
 
@@ -291,54 +382,122 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
-        .tooltip(status_text(&snapshot, true))
+        .tooltip(status_text(snapshot, true))
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(on_menu_event)
         .build(app)?;
 
     {
+        let state = app.state::<AppState>();
         let mut handle = state.tray.lock().unwrap_or_else(|e| e.into_inner());
         *handle = Some(TrayItems {
-            status: status.clone(),
-            toggle: toggle.clone(),
+            status,
+            toggle,
+            pause,
+            continue_last,
+            floating: floating_item,
+            mute: mute_item,
+            today: today_item,
+            unpaid: unpaid_item,
+            projects: project_items,
+            profiles: profile_items,
         });
     }
 
     Ok(())
 }
 
+/// Brings the tray menu up to date without touching the icon: labels and states are rewritten
+/// in place, and the menu is only rebuilt when its composition changed (a project or profile
+/// appeared, disappeared, or the project submenu was reordered by a newer entry).
 pub fn refresh(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let _ = build(&handle);
+        let _ = update(&handle);
     });
 }
 
-pub fn sync_status(app: &AppHandle, snapshot: &TimerSnapshot) {
-    let (show_timer, text, wanted) = {
-        let state = app.state::<AppState>();
-        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let show_timer = db::setting_bool(&conn, "trayShowTimer", true);
-        (
-            show_timer,
-            status_text(snapshot, show_timer),
-            toggle_label(snapshot.running),
-        )
-    };
-    if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_tooltip(Some(text.clone()));
+fn update(app: &AppHandle) -> tauri::Result<()> {
+    let data = menu_data(app);
+    match items(app) {
+        Some(items) if keeps_composition(&items, &data) => {
+            if let Some(tray) = app.tray_by_id("main") {
+                let _ = tray.set_tooltip(Some(status_text(&data.snapshot, true)));
+            }
+            sync_items(&items, &data);
+            Ok(())
+        }
+        _ => build(app),
     }
+}
 
+/// A copy of the stored items, taken without holding the lock: every call below may hop to
+/// the main thread, and a rebuild there needs the same lock.
+fn items(app: &AppHandle) -> Option<TrayItems> {
     let state = app.state::<AppState>();
     let guard = state.tray.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(items) = guard.as_ref() {
-        let _ = items.status.set_text(&text);
-        if items.toggle.text().map(|current| current != wanted).unwrap_or(false) {
-            let _ = items.toggle.set_text(wanted);
-        }
+    guard.clone()
+}
+
+fn keeps_composition(items: &TrayItems, data: &MenuData) -> bool {
+    let projects_match = items.projects.len() == data.projects.len()
+        && items
+            .projects
+            .iter()
+            .zip(&data.projects)
+            .all(|((id, _), (wanted, _))| id == wanted);
+    let profiles_match = items.profiles.len() == data.profiles.len()
+        && items
+            .profiles
+            .iter()
+            .zip(&data.profiles)
+            .all(|((id, _), (wanted, _))| id == wanted);
+    projects_match && profiles_match
+}
+
+fn sync_items(items: &TrayItems, data: &MenuData) {
+    apply_timer(
+        items,
+        &data.snapshot,
+        &status_text(&data.snapshot, data.show_timer),
+    );
+    set_checked(&items.floating, data.floating_enabled);
+    set_checked(&items.mute, data.notifications_enabled);
+    set_text(&items.today, &today_text(data));
+    set_text(&items.unpaid, &unpaid_text(data));
+    for ((_, item), (_, name)) in items.projects.iter().zip(&data.projects) {
+        set_text(item, name);
     }
-    let _ = show_timer;
+    for ((id, item), (_, name)) in items.profiles.iter().zip(&data.profiles) {
+        set_check_text(item, name);
+        set_checked(item, *id == data.active_profile);
+    }
+}
+
+/// The labels that follow the timer itself; this is all a second-by-second tick may touch,
+/// because it needs no database read.
+fn apply_timer(items: &TrayItems, snapshot: &TimerSnapshot, status: &str) {
+    set_text(&items.status, status);
+    set_text(&items.toggle, toggle_label(snapshot.running));
+    set_text(&items.pause, pause_label(snapshot.paused));
+    set_enabled(&items.pause, snapshot.running);
+    set_enabled(&items.continue_last, !snapshot.running);
+}
+
+pub fn sync_status(app: &AppHandle, snapshot: &TimerSnapshot) {
+    let show_timer = {
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::setting_bool(&conn, "trayShowTimer", true)
+    };
+    let text = status_text(snapshot, show_timer);
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(status_text(snapshot, true)));
+    }
+    if let Some(items) = items(app) {
+        apply_timer(&items, snapshot, &text);
+    }
 }
 
 pub fn open_main(app: &AppHandle, view: Option<&str>) {
@@ -356,9 +515,11 @@ pub(crate) fn toggle_timer(app: &AppHandle) {
     let state = app.state::<AppState>();
     let running = {
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row("SELECT COUNT(*) FROM entries WHERE ended_at IS NULL", [], |row| {
-            row.get::<_, i64>(0)
-        })
+        conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE ended_at IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
         .unwrap_or(0)
             > 0
     };
@@ -397,11 +558,8 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         return;
     }
     if let Some(profile_id) = id.strip_prefix("profile:") {
-        let _ = commands::switch_profile(
-            app.clone(),
-            app.state::<AppState>(),
-            profile_id.to_string(),
-        );
+        let _ =
+            commands::switch_profile(app.clone(), app.state::<AppState>(), profile_id.to_string());
         return;
     }
 
