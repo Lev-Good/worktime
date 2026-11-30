@@ -1172,6 +1172,11 @@ pub fn save_payment(
     // currency, so the converted amount is stored instead of being recomputed from a rate
     // that may have changed since.
     let base_agorot = crate::core::converted_agorot(amount_agorot, rate);
+    // The form sends the moment the user saw on their own clock; the ledger keeps the
+    // instant, exactly like entries and expenses do, so "today's payments" cannot slip a day.
+    let paid_at = parse_local(draft.paid_at)
+        .map(format_stamp)
+        .unwrap_or_else(|| draft.paid_at.to_string());
 
     let exists: i64 = conn
         .query_row(
@@ -1195,7 +1200,7 @@ pub fn save_payment(
                 base_agorot,
                 draft.method,
                 draft.note,
-                draft.paid_at,
+                paid_at,
                 payment_id,
                 profile_id
             ],
@@ -1217,7 +1222,7 @@ pub fn save_payment(
                 base_agorot,
                 draft.method,
                 draft.note,
-                draft.paid_at,
+                paid_at,
                 now_str()
             ],
         )

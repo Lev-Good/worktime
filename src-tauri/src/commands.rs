@@ -983,10 +983,19 @@ pub fn continue_last_entry(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 
 #[tauri::command]
 pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput) -> CmdResult<()> {
-    let start = entry
-        .started_at
-        .trim()
-        .replace(' ', "T");
+    {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        save_entry_into(&conn, &entry)?;
+    }
+    broadcast(&app);
+    Ok(())
+}
+
+/// Checks and stores one entry, without Tauri around it, so a whole day of form edits can be
+/// replayed in a test exactly as the screens send them.
+fn save_entry_into(conn: &Connection, entry: &EntryInput) -> Result<(), String> {
+    let start = entry.started_at.trim().replace(' ', "T");
     let end = entry.ended_at.trim().replace(' ', "T");
     let started = db::parse_local(&start).ok_or("שעת התחלה לא תקינה")?;
     let ended = db::parse_local(&end).ok_or("שעת סיום לא תקינה")?;
@@ -997,81 +1006,76 @@ pub fn save_entry(app: AppHandle, state: State<'_, AppState>, entry: EntryInput)
     let start = db::format_stamp(started);
     let end = db::format_stamp(ended);
     let seconds = (ended - started).num_seconds();
-    {
-        require_unlocked(&state)?;
-        let conn = lock(&state);
-        let profile = db::active_profile_id(&conn);
-        // Two records covering the same minutes would double-bill that time, so a new or
-        // edited entry may not overlap any other entry of the same profile.
-        if db::overlapping_entries(&conn, &profile, entry.id.as_deref(), &start, &end) > 0 {
-            return Err("טווח הזמנים חופף לרשומת עבודה אחרת".into());
-        }
-        let client_id: Option<String> = match &entry.project_id {
-            Some(pid) => conn
-                .query_row(
-                    "SELECT client_id FROM projects WHERE id = ?1",
-                    params![pid],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .flatten(),
-            None => None,
-        };
-        let rate = db::resolve_rate_agorot(&conn, entry.project_id.as_deref(), client_id.as_deref(), &profile);
-        let amount = db::amount_agorot(seconds, rate);
-
-        if let Some(id) = &entry.id {
-            conn.execute(
-                "UPDATE entries SET project_id = ?1, client_id = ?2, description = ?3, started_at = ?4,
-                    ended_at = ?5, duration_sec = ?6, rate_agorot = ?7, amount_agorot = ?8,
-                    billable = ?9, paid = ?10,
-                    payment_id = CASE WHEN ?10 = 0 THEN NULL ELSE payment_id END,
-                    tag = ?12
-                 WHERE id = ?11",
-                params![
-                    entry.project_id,
-                    client_id,
-                    entry.description,
-                    start,
-                    end,
-                    seconds,
-                    rate,
-                    amount,
-                    entry.billable as i64,
-                    entry.paid as i64,
-                    id,
-                    entry.tag.trim()
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
-                    ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?6)",
-                params![
-                    uuid::Uuid::new_v4().to_string(),
-                    profile,
-                    entry.project_id,
-                    client_id,
-                    entry.description,
-                    start,
-                    end,
-                    seconds,
-                    rate,
-                    amount,
-                    entry.billable as i64,
-                    entry.paid as i64,
-                    entry.tag.trim()
-                ],
-            )
-                            .map_err(|e| e.to_string())?;
-        }
-        log::info!(target: "entry", "saved {start}..{end} ({seconds}s)");
+    let profile = db::active_profile_id(conn);
+    // Two records covering the same minutes would double-bill that time, so a new or
+    // edited entry may not overlap any other entry of the same profile.
+    if db::overlapping_entries(conn, &profile, entry.id.as_deref(), &start, &end) > 0 {
+        return Err("טווח הזמנים חופף לרישומת עבודה אחרת".into());
     }
-    broadcast(&app);
+    let client_id: Option<String> = match &entry.project_id {
+        Some(pid) => conn
+            .query_row(
+                "SELECT client_id FROM projects WHERE id = ?1",
+                params![pid],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten(),
+        None => None,
+    };
+    let rate = db::resolve_rate_agorot(conn, entry.project_id.as_deref(), client_id.as_deref(), &profile);
+    let amount = db::amount_agorot(seconds, rate);
+
+    if let Some(id) = &entry.id {
+        conn.execute(
+            "UPDATE entries SET project_id = ?1, client_id = ?2, description = ?3, started_at = ?4,
+                ended_at = ?5, duration_sec = ?6, rate_agorot = ?7, amount_agorot = ?8,
+                billable = ?9, paid = ?10,
+                payment_id = CASE WHEN ?10 = 0 THEN NULL ELSE payment_id END,
+                tag = ?12
+             WHERE id = ?11",
+            params![
+                entry.project_id,
+                client_id,
+                entry.description,
+                start,
+                end,
+                seconds,
+                rate,
+                amount,
+                entry.billable as i64,
+                entry.paid as i64,
+                id,
+                entry.tag.trim()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
+                ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?6)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                profile,
+                entry.project_id,
+                client_id,
+                entry.description,
+                start,
+                end,
+                seconds,
+                rate,
+                amount,
+                entry.billable as i64,
+                entry.paid as i64,
+                entry.tag.trim()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    log::info!(target: "entry", "saved {start}..{end} ({seconds}s)");
     Ok(())
 }
 
@@ -2128,7 +2132,6 @@ pub fn set_password(
 #[tauri::command]
 pub fn clear_password(state: State<'_, AppState>, current: String) -> CmdResult<()> {
     require_unlocked(&state)?;
-    require_unlocked(&state)?;
     let conn = lock(&state);
     let existing = db::setting_or(&conn, "passwordHash", "");
     if !existing.is_empty() && !crate::password::verify(&current, &existing) {
@@ -2146,7 +2149,6 @@ pub fn clear_password(state: State<'_, AppState>, current: String) -> CmdResult<
 
 #[tauri::command]
 pub fn list_expenses(state: State<'_, AppState>) -> CmdResult<Vec<Expense>> {
-    require_unlocked(&state)?;
     require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
@@ -2228,7 +2230,6 @@ pub fn delete_expense(app: AppHandle, state: State<'_, AppState>, id: String) ->
 #[tauri::command]
 pub fn budget_forecast(state: State<'_, AppState>) -> CmdResult<Vec<BudgetForecastRow>> {
     require_unlocked(&state)?;
-    require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
     let (day, days) = db::month_progress();
@@ -2281,7 +2282,6 @@ pub fn budget_forecast(state: State<'_, AppState>) -> CmdResult<Vec<BudgetForeca
 
 #[tauri::command]
 pub fn backup_health(state: State<'_, AppState>) -> CmdResult<BackupHealth> {
-    require_unlocked(&state)?;
     require_unlocked(&state)?;
     let conn = lock(&state);
     let enabled = db::setting_bool(&conn, "backupEnabled", false);
@@ -2638,3 +2638,7 @@ mod tests {
         assert_eq!(unavailable_seconds(0, Some(60 * 60_000), 15), 0, "a zero gap adds nothing");
     }
 }
+
+#[cfg(test)]
+#[path = "journey_tests.rs"]
+mod journey_tests;

@@ -4,7 +4,7 @@ import { useApp } from "../lib/store";
 import type { Payment, PaymentInput } from "../lib/types";
 import { Badge, Button, Card, Empty, Field, IconButton, Input, Modal, Select, Stat, Textarea, Toggle } from "../components/ui";
 import { Icon } from "../components/Icon";
-import { CURRENCY_OPTIONS, fmtDate, fmtHM, fmtMoney, nowInputDateTime, normalizeDateTime, todayISO } from "../lib/format";
+import { CURRENCY_OPTIONS, fmtDate, fmtHM, fmtMoney, localDateOf, nowInputDateTime, normalizeDateTime, todayISO } from "../lib/format";
 
 const METHODS = [
   { value: "bank", label: "העברה בנקאית" },
@@ -37,7 +37,9 @@ export default function Payments() {
   useEffect(load, [reloadKey]);
 
   const month = todayISO().slice(0, 7);
-  const thisMonth = items.filter((payment) => payment.paidAt.slice(0, 7) === month);
+  // Stamps are UTC now, so "this month" has to be decided on the local day the payment was
+  // recorded on: a payment at 00:30 on the 1st is still the previous month in UTC.
+  const thisMonth = items.filter((payment) => localDateOf(payment.paidAt).slice(0, 7) === month);
   // Every total is in the profile's currency: a payment in dollars is added as what it was
   // worth at the rate recorded with it, not as the digits the client typed.
   const total = items.reduce((sum, payment) => sum + payment.baseAmount, 0);
@@ -50,7 +52,7 @@ export default function Payments() {
 
   const daysOpen = (value: string | null) => {
     if (!value) return 0;
-    const started = new Date(`${value.slice(0, 10)}T00:00:00`);
+    const started = new Date(`${localDateOf(value)}T00:00:00`);
     if (Number.isNaN(started.getTime())) return 0;
     return Math.max(0, Math.floor((Date.now() - started.getTime()) / 86_400_000));
   };

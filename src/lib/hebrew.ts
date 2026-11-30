@@ -1,4 +1,4 @@
-import { HDate, HebrewCalendar } from "@hebcal/core";
+import { HDate, HebrewCalendar, flags, type HolidayEvent } from "@hebcal/core";
 
 export type HebrewDay = {
   /** The Hebrew date, e.g. כ״ד כִּסְלֵו תשפ״ז. */
@@ -10,6 +10,24 @@ export type HebrewDay = {
 };
 
 const cache = new Map<string, HebrewDay | null>();
+
+/// Which event deserves to be the day's headline. hebcal lists a day's events in its own
+/// order, so the first one can be a minor fast while the festival it belongs to is second:
+/// on 14 Nisan that means "תענית בכורות" instead of "ערב פסח".
+const PRIORITY = [
+  flags.CHAG,
+  flags.CHOL_HAMOED,
+  flags.MODERN_HOLIDAY,
+  flags.MINOR_HOLIDAY,
+  flags.EREV,
+  flags.MAJOR_FAST,
+  flags.MINOR_FAST,
+];
+
+function rank(event: { getFlags: () => number }): number {
+  const index = PRIORITY.findIndex((flag) => event.getFlags() & flag);
+  return index === -1 ? PRIORITY.length : index;
+}
 
 /**
  * The Hebrew date and holiday of one local day.
@@ -28,9 +46,13 @@ export function hebrewDay(iso: string): HebrewDay | null {
     try {
       const day = new HDate(date);
       const events = HebrewCalendar.getHolidaysOnDate(day, true) ?? [];
+      const headline = events.reduce<HolidayEvent | null>(
+        (best, event) => (best === null || rank(event) < rank(best) ? event : best),
+        null,
+      );
       result = {
         label: day.renderGematriya(),
-        holiday: events.length > 0 ? events[0].render("he") : null,
+        holiday: headline ? headline.render("he") : null,
         isShabbat: date.getDay() === 6,
       };
     } catch {

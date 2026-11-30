@@ -598,7 +598,10 @@ fn a_copy_of_the_live_database_is_v6_and_internally_consistent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 6, "the installed build migrated the real data");
+    assert!(
+        (6..=db::SCHEMA_VERSION).contains(&version),
+        "a real database is at some schema this code knows how to read: {version}"
+    );
 
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -668,6 +671,14 @@ fn a_copy_of_the_live_database_is_v6_and_internally_consistent() {
     // Opening through the app's own path must be a no-op on an already-current database.
     let scratch = std::env::temp_dir().join(format!("worktime-migrate-{}.db", std::process::id()));
     std::fs::copy(&path, &scratch).expect("copy for the migration run");
+    // The app runs in WAL mode, so most of the data may live next to the file rather than
+    // in it: a copy without the log would look empty and prove nothing.
+    for suffix in ["-wal", "-shm"] {
+        let from = format!("{path}{suffix}");
+        if std::path::Path::new(&from).exists() {
+            let _ = std::fs::copy(&from, format!("{}{suffix}", scratch.display()));
+        }
+    }
     let reopened = db::open(&scratch).expect("open through the app");
     let version_again: i64 = reopened
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -675,8 +686,13 @@ fn a_copy_of_the_live_database_is_v6_and_internally_consistent() {
     let entries_again: i64 = reopened
         .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
         .expect("count");
-    assert_eq!(version_again, 6, "migrating a current database changes no version");
-    assert_eq!(entries_again, entries, "and loses no rows");
+    // Opening the installed data through the app's own path brings it up to this build.
+    assert_eq!(
+        version_again,
+        db::SCHEMA_VERSION,
+        "opening the live copy migrated it to the schema this build writes"
+    );
+    assert_eq!(entries_again, entries, "and lost no rows on the way");
     drop(reopened);
     let _ = std::fs::remove_file(&scratch);
     let _ = std::fs::remove_file(format!("{}-wal", scratch.display()));

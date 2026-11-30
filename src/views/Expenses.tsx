@@ -18,6 +18,7 @@ import {
 import {
   fmtDate,
   fmtMoney,
+  localDateOf,
   nowInputDateTime,
   normalizeDateTime,
   toInputDateTime,
@@ -72,7 +73,8 @@ export default function Expenses() {
   const monthTotal = useMemo(
     () =>
       items
-        .filter((item) => item.spentAt.slice(0, 7) === month)
+        // The stored stamp is UTC; the month that matters is the local one it was typed in.
+        .filter((item) => localDateOf(item.spentAt).slice(0, 7) === month)
         .reduce((sum, item) => sum + item.amount, 0),
     [items, month]
   );
