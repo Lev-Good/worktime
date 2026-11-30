@@ -13,7 +13,7 @@ import { fmtClock, fmtHM, fmtMoney, fmtTime, relativeDay, todayISO } from "../li
 import { hebrewDay } from "../lib/hebrew";
 
 export default function Dashboard() {
-  const { settings, currency, timer, projects, navigate, notify, reloadKey } = useApp();
+  const { settings, currency, timer, timers, projects, navigate, notify, reloadKey } = useApp();
   const [data, setData] = useState<DashboardData | null>(null);
   const [recent, setRecent] = useState<Entry[]>([]);
   const [forecast, setForecast] = useState<BudgetForecastRow[]>([]);
@@ -67,12 +67,15 @@ export default function Dashboard() {
     [data]
   );
 
-  const start = async () => {
+  const maxParallel = Math.max(1, settingNumber(settings, "maxParallelTimers", 2));
+  const canAddParallel = timers.length < maxParallel;
+
+  const start = async (parallel = false) => {
     setBusy(true);
     try {
-      await api.startTimer(projectId || null, description);
+      await api.startTimer(projectId || null, description, parallel);
       setDescription("");
-      notify("הטיימר הופעל. עבודה נעימה!");
+      notify(parallel ? "טיימר נוסף הופעל במקביל" : "הטיימר הופעל. עבודה נעימה!");
     } catch (error) {
       notify(errorText(error), "error");
     } finally {
@@ -80,10 +83,10 @@ export default function Dashboard() {
     }
   };
 
-  const stop = async () => {
+  const stop = async (id?: string) => {
     setBusy(true);
     try {
-      await api.stopTimer();
+      await api.stopTimer(id ?? null);
       notify("הרשומה נשמרה ביומן העבודה");
     } catch (error) {
       notify(errorText(error), "error");
@@ -101,14 +104,14 @@ export default function Dashboard() {
     }
   };
 
-  const togglePause = async () => {
+  const togglePause = async (id?: string, paused = timer.paused) => {
     setBusy(true);
     try {
-      if (timer.paused) {
-        await api.resumeTimer();
+      if (paused) {
+        await api.resumeTimer(id ?? null);
         notify("חזרתם לעבודה — הטיימר ממשיך מאותה נקודה");
       } else {
-        await api.pauseTimer();
+        await api.pauseTimer(id ?? null);
         notify("הטיימר הושהה; זמן ההפסקה לא ייחשב לחיוב");
       }
     } catch (error) {
@@ -187,11 +190,13 @@ export default function Dashboard() {
           className="card-hero"
           title="הטיימר שלי"
           subtitle={
-            timer.paused
-              ? "הטיימר מושהה — הזמן הזה אינו נספר"
-              : timer.running
-                ? "העבודה נמדדת בזמן אמת"
-                : "בחרו פרויקט והתחילו לעבוד"
+            timers.length > 1
+              ? `${timers.length} טיימרים רצים במקביל — כל אחד נמדד בנפרד`
+              : timer.paused
+                ? "הטיימר מושהה — הזמן הזה אינו נספר"
+                : timer.running
+                  ? "העבודה נמדדת בזמן אמת"
+                  : "בחרו פרויקט והתחילו לעבוד"
           }
           actions={
             <Badge tone={timer.paused ? "warn" : timer.running ? "ok" : "neutral"}>
@@ -220,21 +225,81 @@ export default function Dashboard() {
               size="lg"
               icon={timer.running ? "stop" : "play"}
               loading={busy}
-              onClick={() => void (timer.running ? stop() : start())}
+              onClick={() => void (timer.running ? stop(timer.active?.id) : start())}
             >
               {timer.running ? "עצור וסכם" : "התחל עבודה"}
             </Button>
             {timer.running && (
-              <Button variant="soft" size="lg" icon="clock" loading={busy} onClick={() => void togglePause()}>
+              <Button
+                variant="soft"
+                size="lg"
+                icon="clock"
+                loading={busy}
+                onClick={() => void togglePause()}
+              >
                 {timer.paused ? "המשך" : "הפסקה"}
+              </Button>
+            )}
+            {timer.running && (
+              <Button
+                variant="outline"
+                size="lg"
+                icon="plus"
+                loading={busy}
+                disabled={!canAddParallel}
+                title={
+                  canAddParallel
+                    ? "פתיחת טיימר נוסף במקביל לזה שרץ"
+                    : `רצים כבר ${maxParallel} טיימרים — אפשר להעלות את המגבלה בהגדרות`
+                }
+                onClick={() => void start(true)}
+              >
+                במקביל
               </Button>
             )}
           </div>
 
-          {!timer.running && (
-            <div className="timer-controls">
+          {timers.length > 1 && (
+            <div className="stack" style={{ marginTop: 14, gap: 8 }}>
+              <span className="section-title">כל הטיימרים הפעילים</span>
+              {timers.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="row"
+                  style={{ justifyContent: "space-between", alignItems: "center" }}
+                >
+                  <div className="list-main">
+                    <strong>
+                      {entry.projectName ?? "ללא פרויקט"}
+                      {entry.description ? ` · ${entry.description}` : ""}
+                    </strong>
+                    <span className="muted small">
+                      {entry.pausedAt ? "מושהה" : "רץ"} · {fmtHM(entry.durationSec)} ·{" "}
+                      {fmtMoney(entry.amount, currency)}
+                    </span>
+                  </div>
+                  <div className="row">
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      onClick={() => void togglePause(entry.id, entry.pausedAt !== null)}
+                    >
+                      {entry.pausedAt ? "המשך" : "הפסקה"}
+                    </Button>
+                    <Button size="sm" variant="danger" onClick={() => void stop(entry.id)}>
+                      עצור
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="timer-controls">
               <label className="field">
-                <span className="field-label">פרויקט</span>
+                <span className="field-label">
+                  {timer.running ? "המשימה הבאה / במקביל" : "פרויקט"}
+                </span>
                 <select
                   className="input select"
                   value={projectId}
@@ -252,7 +317,9 @@ export default function Dashboard() {
                 </select>
               </label>
               <label className="field">
-                <span className="field-label">מה עושים עכשיו?</span>
+                <span className="field-label">
+                  {timer.running ? "מה עושים במשימה הבאה?" : "מה עושים עכשיו?"}
+                </span>
                 <input
                   className="input"
                   placeholder="לדוגמה: עיצוב מסך הבית"
@@ -263,7 +330,6 @@ export default function Dashboard() {
                 />
               </label>
             </div>
-          )}
 
           {!timer.running && (
             <div className="row" style={{ marginTop: 10 }}>
@@ -284,7 +350,11 @@ export default function Dashboard() {
                     type="button"
                     className={`chip ${timer.active?.projectId === project.id ? "is-active" : ""}`}
                     onClick={() => void startQuick(project.id)}
-                    disabled={timer.running}
+                    title={
+                      timer.running
+                        ? `החלפה מהירה: עצירת הטיימר הנוכחי ומעבר ל${project.name}`
+                        : `התחלת טיימר ב${project.name}`
+                    }
                   >
                     <span className="chip-dot" style={{ background: project.color }} />
                     {project.name}

@@ -13,6 +13,7 @@ import type {
   DriveFile,
   DriveStatus,
   EntriesPage,
+  Entry,
   EntryInput,
   ImportSummary,
   NotificationItem,
@@ -24,6 +25,7 @@ import type {
   Project,
   ProjectInput,
   Report,
+  SearchHit,
   Settings,
   TimerSnapshot,
   UpdateInfo,
@@ -53,14 +55,17 @@ export const api = {
     limit?: number;
     offset?: number;
   }) => invoke<EntriesPage>("list_entries", params),
-  startTimer: (projectId: string | null, description = "") =>
-    invoke<TimerSnapshot>("start_timer", { projectId, description }),
-  stopTimer: () => invoke<TimerSnapshot>("stop_timer"),
-  pauseTimer: () => invoke<TimerSnapshot>("pause_timer"),
-  resumeTimer: () => invoke<TimerSnapshot>("resume_timer"),
+  startTimer: (projectId: string | null, description = "", parallel = false) =>
+    invoke<TimerSnapshot>("start_timer", { projectId, description, parallel }),
+  stopTimer: (id?: string | null) => invoke<TimerSnapshot>("stop_timer", { id: id ?? null }),
+  pauseTimer: (id?: string | null) => invoke<TimerSnapshot>("pause_timer", { id: id ?? null }),
+  resumeTimer: (id?: string | null) => invoke<TimerSnapshot>("resume_timer", { id: id ?? null }),
+  runningTimers: () => invoke<Entry[]>("running_timers"),
+  searchAll: (query: string) => invoke<SearchHit[]>("search_all", { query }),
   continueLast: () => invoke<TimerSnapshot>("continue_last_entry"),
   saveEntry: (entry: EntryInput) => invoke<void>("save_entry", { entry }),
   deleteEntry: (id: string) => invoke<void>("delete_entry", { id }),
+  restoreEntry: (id: string) => invoke<void>("restore_entry", { id }),
   setEntryPaid: (id: string, paid: boolean) => invoke<void>("set_entry_paid", { id, paid }),
 
   report: (from: string, to: string) => invoke<Report>("report", { from, to }),
@@ -74,6 +79,7 @@ export const api = {
   expenses: () => invoke<Expense[]>("list_expenses"),
   saveExpense: (expense: ExpenseInput) => invoke<string>("save_expense", { expense }),
   deleteExpense: (id: string) => invoke<void>("delete_expense", { id }),
+  restoreExpense: (id: string) => invoke<void>("restore_expense", { id }),
   budgetForecast: () => invoke<BudgetForecastRow[]>("budget_forecast"),
   backupHealth: () => invoke<BackupHealth>("backup_health"),
 
@@ -91,6 +97,7 @@ export const api = {
   savePayment: (payment: PaymentInput) =>
     invoke<PaymentSettlement>("save_payment", { payment }),
   deletePayment: (id: string) => invoke<void>("delete_payment", { id }),
+  restorePayment: (id: string) => invoke<void>("restore_payment", { id }),
 
   notifications: () => invoke<NotificationItem[]>("list_notifications"),
   markNotification: (id: string, read: boolean) =>

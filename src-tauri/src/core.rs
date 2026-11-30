@@ -94,6 +94,138 @@ pub fn budget_forecast(
     }
 }
 
+/// How an hour turns into money: rounding, a minimum, and the extra a night or weekend hour
+/// is worth. All of it is plain arithmetic so the screens, the timer and the CSV import
+/// charge an entry the same way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BillingRules {
+    /// Billable time is rounded up to this many minutes. `0` leaves it exact.
+    pub rounding_minutes: i64,
+    /// The least billable time a single entry can have. `0` turns the minimum off.
+    pub minimum_minutes: i64,
+    /// Minutes from local midnight when the night premium starts.
+    pub night_from: u32,
+    /// Minutes from local midnight when the night premium ends (wrapping past midnight).
+    pub night_to: u32,
+    /// Multiplier for hours inside the night window. `1.0` means no premium.
+    pub night_multiplier: f64,
+    /// Multiplier for Friday and Saturday hours. `1.0` means no premium.
+    pub weekend_multiplier: f64,
+}
+
+impl Default for BillingRules {
+    fn default() -> Self {
+        BillingRules {
+            rounding_minutes: 0,
+            minimum_minutes: 0,
+            night_from: 22 * 60,
+            night_to: 6 * 60,
+            night_multiplier: 1.0,
+            weekend_multiplier: 1.0,
+        }
+    }
+}
+
+impl BillingRules {
+    /// True when nothing in the policy changes what an entry costs, so the fast path can be
+    /// taken and the amount is exactly `seconds * rate`.
+    pub fn is_plain(&self) -> bool {
+        self.night_multiplier == 1.0 && self.weekend_multiplier == 1.0 && self.minimum_minutes == 0
+    }
+}
+
+/// Rounds a duration up to the nearest whole step. `0` leaves it unchanged.
+pub fn round_up_seconds(seconds: i64, minutes: i64) -> i64 {
+    let step = minutes.max(0) * 60;
+    if step <= 0 || seconds <= 0 {
+        return seconds.max(0);
+    }
+    ((seconds + step - 1) / step) * step
+}
+
+fn night_minutes(clock: chrono::NaiveTime) -> u32 {
+    use chrono::Timelike;
+    clock.hour() * 60 + clock.minute()
+}
+
+fn in_night_window(minutes: u32, from: u32, to: u32) -> bool {
+    if from == to {
+        return false;
+    }
+    if from < to {
+        minutes >= from && minutes < to
+    } else {
+        minutes >= from || minutes < to
+    }
+}
+
+fn premium_at(at: chrono::NaiveDateTime, rules: &BillingRules) -> f64 {
+    use chrono::Datelike;
+    let mut multiplier = 1.0;
+    // The Israeli weekend is Friday and Saturday, which is what a freelancer means by
+    // "weekend rates" here.
+    let weekday = at.weekday().num_days_from_monday();
+    if weekday == 4 || weekday == 5 {
+        multiplier *= rules.weekend_multiplier.max(0.0);
+    }
+    if in_night_window(night_minutes(at.time()), rules.night_from, rules.night_to) {
+        multiplier *= rules.night_multiplier.max(0.0);
+    }
+    multiplier
+}
+
+/// Billable seconds of an entry once the policy's premiums are applied.
+///
+/// The worked time is spread over the entry's real interval minute by minute, so a night shift
+/// that ends at 06:30 pays the night rate only up to 06:00. Paused and idle time were already
+/// taken out of `worked`, and the rest is scaled by `worked / elapsed` so it is removed
+/// proportionally instead of from the cheap hours.
+pub fn weighted_seconds(
+    worked: i64,
+    started: chrono::NaiveDateTime,
+    ended: chrono::NaiveDateTime,
+    rules: &BillingRules,
+) -> f64 {
+    let billed = round_up_seconds(worked, rules.rounding_minutes) as f64;
+    if billed <= 0.0 || rules.is_plain() {
+        return billed;
+    }
+    let elapsed = (ended - started).num_seconds();
+    if elapsed <= 0 {
+        return billed;
+    }
+    let mut weighted = 0.0;
+    let mut cursor = started;
+    while cursor < ended {
+        // A minute at a time keeps the boundary exact to the minute, which is finer than any
+        // tariff anyone writes down, and a 12-hour entry is only 720 steps.
+        let next = (cursor + chrono::Duration::minutes(1)).min(ended);
+        weighted += (next - cursor).num_seconds() as f64 * premium_at(cursor, rules);
+        cursor = next;
+    }
+    weighted * (billed / elapsed as f64)
+}
+
+/// The amount an entry is worth in agorot under the policy: rounded, premium-weighted, and
+/// never below the minimum.
+pub fn billable_amount(
+    worked: i64,
+    started: chrono::NaiveDateTime,
+    ended: chrono::NaiveDateTime,
+    rate_agorot: i64,
+    rules: &BillingRules,
+) -> i64 {
+    if worked <= 0 || rate_agorot <= 0 {
+        return 0;
+    }
+    let mut seconds = weighted_seconds(worked, started, ended, rules);
+    let minimum = (rules.minimum_minutes.max(0) * 60) as f64;
+    if minimum > seconds {
+        seconds = minimum;
+    }
+    (seconds * rate_agorot as f64 / 3600.0).round() as i64
+}
+
 /// The window a report covers, expressed as UTC instants for the SQL layer.
 ///
 /// A day is a local day: from midnight to the last second, in the user's timezone, whatever
@@ -177,5 +309,84 @@ mod tests {
         // last second of the day is 21:59:59 UTC.
         assert_eq!(&start[..13], "2026-11-28T22");
         assert_eq!(&end[..13], "2026-11-29T21");
+    }
+
+    fn at(day: u32, hour: u32) -> chrono::NaiveDateTime {
+        // 2026-11-01 is a Sunday, so day + 5 is Friday and day + 6 is Saturday.
+        (chrono::NaiveDate::from_ymd_opt(2026, 11, day).unwrap())
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_default_policy_charges_exactly_the_rate_times_the_hours() {
+        let rules = BillingRules::default();
+        let amount = billable_amount(7_500, at(1, 9), at(1, 11), 10_000, &rules);
+        assert_eq!(amount, 20_833, "45 minutes at 100 NIS an hour");
+        assert_eq!(weighted_seconds(7_500, at(1, 9), at(1, 11), &rules), 7_500.0);
+    }
+
+    #[test]
+    fn rounding_charges_the_step_but_not_more() {
+        let rules = BillingRules {
+            rounding_minutes: 15,
+            ..BillingRules::default()
+        };
+        // 1h07 becomes 1h15.
+        let amount = billable_amount(4_020, at(1, 9), at(1, 10), 20_000, &rules);
+        assert_eq!(amount, 25_000);
+    }
+
+    #[test]
+    fn a_minimum_prices_a_short_call_as_a_whole_half_hour() {
+        let rules = BillingRules {
+            minimum_minutes: 30,
+            ..BillingRules::default()
+        };
+        let amount = billable_amount(300, at(1, 9), at(1, 9), 20_000, &rules);
+        assert_eq!(amount, 10_000, "five minutes still costs half an hour");
+    }
+
+    #[test]
+    fn the_night_premium_applies_only_to_the_night_hours() {
+        let rules = BillingRules {
+            night_multiplier: 1.5,
+            ..BillingRules::default()
+        };
+        // 21:00-23:00: one plain hour and one hour at 1.5.
+        let worked = 7_200;
+        let weighted = weighted_seconds(worked, at(1, 21), at(1, 23), &rules);
+        assert_eq!(weighted, 9_000.0);
+        let amount = billable_amount(worked, at(1, 21), at(1, 23), 20_000, &rules);
+        assert_eq!(amount, 50_000);
+    }
+
+    #[test]
+    fn a_weekend_hour_is_worth_its_own_multiplier() {
+        let rules = BillingRules {
+            weekend_multiplier: 1.25,
+            ..BillingRules::default()
+        };
+        // Friday 10:00-12:00, away from the night window.
+        let amount = billable_amount(7_200, at(6, 10), at(6, 12), 20_000, &rules);
+        assert_eq!(amount, 50_000, "two weekend hours at 125%");
+    }
+
+    #[test]
+    fn paused_time_is_taken_out_in_proportion_to_the_premium() {
+        let rules = BillingRules {
+            night_multiplier: 2.0,
+            ..BillingRules::default()
+        };
+        // Two wall-clock night hours, of which only one was actually worked.
+        let weighted = weighted_seconds(3_600, at(1, 22), at(2, 0), &rules);
+        // Half the wall clock was worked, and all of it was night: one hour at double.
+        assert_eq!(weighted, 7_200.0);
+    }
+
+    #[test]
+    fn a_clock_that_does_not_move_costs_nothing() {
+        let rules = BillingRules::default();
+        assert_eq!(billable_amount(0, at(1, 9), at(1, 9), 20_000, &rules), 0);
     }
 }

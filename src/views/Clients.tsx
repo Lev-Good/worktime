@@ -66,6 +66,28 @@ export default function Clients() {
     }
   };
 
+  const toggleArchived = async (client: Client) => {
+    try {
+      await api.saveClient({
+        id: client.id,
+        name: client.name,
+        contact: client.contact,
+        email: client.email,
+        phone: client.phone,
+        address: client.address,
+        notes: client.notes,
+        hourlyRate: client.hourlyRate,
+        currency: client.currency,
+        currencyRate: client.currencyRate,
+        archived: !client.archived,
+      });
+      notify(client.archived ? "הלקוח הוחזר לפעילים" : "הלקוח הועבר לארכיון");
+      load();
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
   const remove = async (client: Client) => {
     if (!window.confirm(`למחוק את הלקוח "${client.name}"? הפרויקטים והרשומות יישארו ללא שיוך ללקוח.`))
       return;
@@ -189,6 +211,11 @@ export default function Clients() {
                         archived: client.archived,
                       })
                     }
+                  />
+                  <IconButton
+                    icon="archive"
+                    label={client.archived ? "החזרה לפעילים" : "העברה לארכיון"}
+                    onClick={() => void toggleArchived(client)}
                   />
                   <IconButton icon="trash" label="מחיקה" onClick={() => void remove(client)} />
                 </div>

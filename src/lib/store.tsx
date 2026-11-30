@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import type {
   Client,
+  Entry,
   NotificationItem,
   Profile,
   Project,
@@ -27,6 +28,8 @@ export type AppStore = {
   profiles: Profile[];
   activeProfileId: string;
   timer: TimerSnapshot;
+  /** Every timer that is open right now, oldest first. */
+  timers: Entry[];
   projects: Project[];
   clients: Client[];
   notifications: NotificationItem[];

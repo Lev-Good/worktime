@@ -816,11 +816,24 @@ mod entries_tests {
 }
 
 #[tauri::command]
-pub fn start_timer(app: AppHandle, state: State<'_, AppState>, project_id: Option<String>, description: Option<String>) -> CmdResult<TimerSnapshot> {
+pub fn start_timer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    description: Option<String>,
+    parallel: Option<bool>,
+) -> CmdResult<TimerSnapshot> {
     {
         require_unlocked(&state)?;
         let conn = lock(&state);
-        begin_entry(&conn, project_id, description, String::new(), None)?;
+        begin_entry(
+            &conn,
+            project_id,
+            description,
+            String::new(),
+            None,
+            parallel.unwrap_or(false),
+        )?;
     }
     broadcast(&app);
     Ok(timer_snapshot(&app))
@@ -834,8 +847,27 @@ fn begin_entry(
     description: Option<String>,
     tag: String,
     billable: Option<bool>,
+    parallel: bool,
 ) -> Result<(), String> {
-    let _ = stop_active(conn)?;
+    if parallel {
+        // A second timer is for the call that happens while the first task is still open.
+        // It is capped, so a stuck timer cannot quietly accumulate a pile of them.
+        let open: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE profile_id = ?1 AND ended_at IS NULL",
+                params![db::active_profile_id(conn)],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let limit = db::setting_i64(conn, "maxParallelTimers", 2).clamp(1, 8);
+        if open >= limit {
+            return Err(format!(
+                "כבר רצים {open} טיימרים. אפשר להעלות את המגבלה בהגדרות או לעצור אחד מהם"
+            ));
+        }
+    } else {
+        let _ = stop_active(conn, None)?;
+    }
     let profile = db::active_profile_id(conn);
     let client_id: Option<String> = match &project_id {
         Some(pid) => conn
@@ -874,32 +906,33 @@ fn begin_entry(
 
 /// Closes the running entry and returns the number of seconds it was credited with, or
 /// `None` when there was nothing to stop.
-fn stop_active(conn: &Connection) -> Result<Option<i64>, String> {
+fn stop_active(conn: &Connection, id: Option<&str>) -> Result<Option<i64>, String> {
     // A pause that is still open ends with the entry: those minutes were not worked.
-    if db::is_paused(conn) {
-        let _ = db::manual_resume(conn);
-    }
+    let _ = db::manual_resume(conn, id);
     db::sync_active_entry(conn);
     // The rate is read in agorot straight from the row, so the price is computed once,
     // in integers, without a shekel round trip in between.
-    let active: Option<(String, i64, i64)> = conn
+    let active: Option<(String, i64, i64, String)> = conn
         .query_row(
-            "SELECT id, duration_sec, rate_agorot FROM entries WHERE ended_at IS NULL
+            "SELECT id, duration_sec, rate_agorot, started_at FROM entries
+             WHERE ended_at IS NULL AND (?1 IS NULL OR id = ?1)
              ORDER BY started_at DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .ok()
         .flatten();
 
-    if let Some((id, worked, rate_agorot)) = active {
-        let rounding = db::setting_i64(conn, "roundingMinutes", 0);
-        let seconds = db::round_seconds(worked.max(0), rounding);
-        let amount = db::amount_agorot(seconds, rate_agorot);
+    if let Some((id, worked, rate_agorot, started_at)) = active {
+        let seconds = worked.max(0);
+        let ended_at = db::now_str();
+        // The stored duration stays the time actually worked; rounding, the minimum and the
+        // night/weekend premiums change what it costs, not how long it took.
+        let amount = db::price_amount(conn, &started_at, &ended_at, seconds, rate_agorot);
         conn.execute(
             "UPDATE entries SET ended_at = ?1, duration_sec = ?2, amount_agorot = ?3 WHERE id = ?4",
-            params![db::now_str(), seconds, amount, id],
+            params![ended_at, seconds, amount, id],
         )
         .map_err(|e| e.to_string())?;
         return Ok(Some(seconds));
@@ -908,11 +941,15 @@ fn stop_active(conn: &Connection) -> Result<Option<i64>, String> {
 }
 
 #[tauri::command]
-pub fn stop_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+pub fn stop_timer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> CmdResult<TimerSnapshot> {
     {
         require_unlocked(&state)?;
         let conn = lock(&state);
-        let _ = stop_active(&conn)?;
+        let _ = stop_active(&conn, id.as_deref())?;
     }
     broadcast(&app);
     Ok(timer_snapshot(&app))
@@ -921,11 +958,15 @@ pub fn stop_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Timer
 /// Freezes the running timer (lunch, a phone call) instead of stopping it, so the entry stays
 /// whole and the paused minutes are never billed.
 #[tauri::command]
-pub fn pause_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+pub fn pause_timer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> CmdResult<TimerSnapshot> {
     {
         require_unlocked(&state)?;
         let conn = lock(&state);
-        if db::manual_pause(&conn).is_none() {
+        if db::manual_pause(&conn, id.as_deref()).is_none() {
             return Err("אין טיימר פעיל להשהות".into());
         }
     }
@@ -934,11 +975,15 @@ pub fn pause_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Time
 }
 
 #[tauri::command]
-pub fn resume_timer(app: AppHandle, state: State<'_, AppState>) -> CmdResult<TimerSnapshot> {
+pub fn resume_timer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> CmdResult<TimerSnapshot> {
     {
         require_unlocked(&state)?;
         let conn = lock(&state);
-        if db::manual_resume(&conn).is_none() {
+        if db::manual_resume(&conn, id.as_deref()).is_none() {
             return Err("הטיימר אינו מושהה".into());
         }
     }
@@ -975,7 +1020,7 @@ pub fn continue_last_entry(app: AppHandle, state: State<'_, AppState>) -> CmdRes
         let (project_id, description, billable, tag) =
             last.ok_or("אין רשומה קודמת שאפשר להמשיך ממנה")?;
         let description = Some(description).filter(|text| !text.trim().is_empty());
-        begin_entry(&conn, project_id, description, tag, Some(billable == 1))?;
+        begin_entry(&conn, project_id, description, tag, Some(billable == 1), false)?;
     }
     broadcast(&app);
     Ok(timer_snapshot(&app))
@@ -1026,7 +1071,9 @@ fn save_entry_into(conn: &Connection, entry: &EntryInput) -> Result<(), String> 
         None => None,
     };
     let rate = db::resolve_rate_agorot(conn, entry.project_id.as_deref(), client_id.as_deref(), &profile);
-    let amount = db::amount_agorot(seconds, rate);
+    // A typed entry follows the same billing policy as a stopped timer, so rounding, the
+    // minimum and the night/weekend premiums cannot be true for one and ignored by the other.
+    let amount = db::price_amount(conn, &start, &end, seconds, rate);
 
     if let Some(id) = &entry.id {
         conn.execute(
@@ -1084,8 +1131,20 @@ pub fn delete_entry(app: AppHandle, state: State<'_, AppState>, id: String) -> C
     {
         require_unlocked(&state)?;
         let conn = lock(&state);
-        conn.execute("DELETE FROM entries WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
+        // Moved to `entries_trash` rather than destroyed. The whole row survives, so an undo
+        // restores the same record — same id, same stored rate and amount, same paid state.
+        db::archive_row(&conn, "entries", &id)?;
+    }
+    broadcast(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn restore_entry(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        db::restore_row(&conn, "entries", &id)?;
     }
     broadcast(&app);
     Ok(())
@@ -1108,6 +1167,205 @@ pub fn set_entry_paid(app: AppHandle, state: State<'_, AppState>, id: String, pa
     }
     broadcast(&app);
     Ok(())
+}
+
+/// Every timer that is open right now, oldest first. The dashboard uses it to show a row per
+/// running timer instead of pretending only one can run.
+#[tauri::command]
+pub fn running_timers(state: State<'_, AppState>) -> CmdResult<Vec<Entry>> {
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    db::sync_active_entry(&conn);
+    let profile = db::active_profile_id(&conn);
+    let mut stmt = conn
+        .prepare(&format!(
+            "{ENTRY_SELECT} WHERE e.profile_id = ?1 AND e.ended_at IS NULL
+             ORDER BY e.started_at ASC"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![profile], map_entry)
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+/// One query across the things a user actually looks for: a phrase from a note, a client, a
+/// project, an expense or a payment. Each kind is capped, so a single noisy table cannot push
+/// the useful hit off the list.
+#[tauri::command]
+pub fn search_all(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+) -> CmdResult<Vec<SearchHit>> {
+    require_unlocked(&state)?;
+    let conn = lock(&state);
+    let term = query.trim();
+    if term.chars().count() < 2 {
+        return Ok(Vec::new());
+    }
+    let profile = db::active_profile_id(&conn);
+    let pattern = like_pattern(term);
+    let per_kind = limit.unwrap_or(5).clamp(1, 10);
+    let mut hits: Vec<SearchHit> = Vec::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT e.id, e.description, COALESCE(p.name,''), COALESCE(c.name,''), e.started_at,
+                e.duration_sec
+         FROM entries e
+         LEFT JOIN projects p ON p.id = e.project_id
+         LEFT JOIN clients c ON c.id = e.client_id
+         WHERE e.profile_id = ?1 AND (
+            e.description LIKE ?2 ESCAPE '\\' OR p.name LIKE ?2 ESCAPE '\\'
+            OR c.name LIKE ?2 ESCAPE '\\' OR e.tag LIKE ?2 ESCAPE '\\')
+         ORDER BY e.started_at DESC LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![profile, pattern, per_kind], |row| {
+            let description: String = row.get(1)?;
+            let project: String = row.get(2)?;
+            let client: String = row.get(3)?;
+            let seconds: i64 = row.get(5)?;
+            let title = if !description.trim().is_empty() {
+                description
+            } else if !project.is_empty() {
+                project.clone()
+            } else {
+                "רשומת זמן".to_string()
+            };
+            let subtitle = [project, client, duration_label(seconds)]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Ok(SearchHit {
+                kind: "entry".into(),
+                id: row.get(0)?,
+                title,
+                subtitle,
+                date: row.get(4)?,
+                view: "entries".into(),
+            })
+        }) {
+            hits.extend(rows.flatten());
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, contact, email, phone, created_at FROM clients
+         WHERE profile_id = ?1 AND (
+            name LIKE ?2 ESCAPE '\\' OR contact LIKE ?2 ESCAPE '\\'
+            OR email LIKE ?2 ESCAPE '\\' OR phone LIKE ?2 ESCAPE '\\')
+         ORDER BY name LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![profile, pattern, per_kind], |row| {
+            let contact: String = row.get(2)?;
+            let email: String = row.get(3)?;
+            let phone: String = row.get(4)?;
+            let subtitle = [contact, email, phone]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Ok(SearchHit {
+                kind: "client".into(),
+                id: row.get(0)?,
+                title: row.get(1)?,
+                subtitle,
+                date: row.get(5)?,
+                view: "clients".into(),
+            })
+        }) {
+            hits.extend(rows.flatten());
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT p.id, p.name, p.description, COALESCE(c.name,''), p.created_at
+         FROM projects p LEFT JOIN clients c ON c.id = p.client_id
+         WHERE p.profile_id = ?1 AND (
+            p.name LIKE ?2 ESCAPE '\\' OR p.description LIKE ?2 ESCAPE '\\'
+            OR c.name LIKE ?2 ESCAPE '\\')
+         ORDER BY p.archived ASC, p.created_at DESC LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![profile, pattern, per_kind], |row| {
+            let description: String = row.get(2)?;
+            let client: String = row.get(3)?;
+            let subtitle = [client, description]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Ok(SearchHit {
+                kind: "project".into(),
+                id: row.get(0)?,
+                title: row.get(1)?,
+                subtitle,
+                date: row.get(4)?,
+                view: "projects".into(),
+            })
+        }) {
+            hits.extend(rows.flatten());
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, description, category, spent_at FROM expenses
+         WHERE profile_id = ?1 AND (
+            description LIKE ?2 ESCAPE '\\' OR category LIKE ?2 ESCAPE '\\')
+         ORDER BY spent_at DESC LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![profile, pattern, per_kind], |row| {
+            let description: String = row.get(1)?;
+            let category: String = row.get(2)?;
+            Ok(SearchHit {
+                kind: "expense".into(),
+                id: row.get(0)?,
+                title: if description.trim().is_empty() {
+                    "הוצאה".to_string()
+                } else {
+                    description
+                },
+                subtitle: category,
+                date: row.get(3)?,
+                view: "expenses".into(),
+            })
+        }) {
+            hits.extend(rows.flatten());
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT p.id, p.amount_agorot, p.currency, p.note, p.method, p.paid_at, COALESCE(c.name,'')
+         FROM payments p LEFT JOIN clients c ON c.id = p.client_id
+         WHERE p.profile_id = ?1 AND (
+            p.note LIKE ?2 ESCAPE '\\' OR c.name LIKE ?2 ESCAPE '\\' OR p.method LIKE ?2 ESCAPE '\\')
+         ORDER BY p.paid_at DESC LIMIT ?3",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![profile, pattern, per_kind], |row| {
+            let amount: i64 = row.get(1)?;
+            let currency: String = row.get(2)?;
+            let note: String = row.get(3)?;
+            let client: String = row.get(6)?;
+            Ok(SearchHit {
+                kind: "payment".into(),
+                id: row.get(0)?,
+                title: format!(
+                    "תשלום {:.2} {currency}",
+                    db::to_shekels(amount)
+                ),
+                subtitle: [client, note].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" · "),
+                date: row.get(5)?,
+                view: "payments".into(),
+            })
+        }) {
+            hits.extend(rows.flatten());
+        }
+    }
+
+    Ok(hits)
 }
 
 #[tauri::command]
@@ -1684,6 +1942,17 @@ pub fn delete_payment(app: AppHandle, state: State<'_, AppState>, id: String) ->
     Ok(())
 }
 
+#[tauri::command]
+pub fn restore_payment(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        db::restore_payment(&conn, &id)?;
+    }
+    broadcast(&app);
+    Ok(())
+}
+
 /// The notification centre of the active profile only. A reminder raised in one profile says
 /// nothing about another business, and the unread badge in the UI is derived from this list.
 #[tauri::command]
@@ -1921,7 +2190,7 @@ pub fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: String) ->
             .optional()
             .ok()
             .flatten();
-        let stopped = stop_active(&conn)?;
+        let stopped = stop_active(&conn, None)?;
         conn.execute("UPDATE profiles SET is_active = 0", [])
             .map_err(|e| e.to_string())?;
         conn.execute("UPDATE profiles SET is_active = 1 WHERE id = ?1", params![id])
@@ -2213,12 +2482,22 @@ pub fn save_expense(
 pub fn delete_expense(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     require_unlocked(&state)?;
     {
-        require_unlocked(&state)?;
         let conn = lock(&state);
         let profile = db::active_profile_id(&conn);
         db::delete_expense(&conn, &profile, &id)?;
     }
-    log::info!(target: "expenses", "expense deleted {id}");
+    log::info!(target: "expenses", "expense archived {id}");
+    broadcast(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn restore_expense(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    require_unlocked(&state)?;
+    {
+        let conn = lock(&state);
+        db::restore_row(&conn, "expenses", &id)?;
+    }
     broadcast(&app);
     Ok(())
 }
@@ -2453,7 +2732,7 @@ fn pause_unavailable(app: &AppHandle, gap: i64, idle_notified: &mut bool) {
     let paused = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::pause_active_entry(&conn, seconds)
+        db::pause_active_entry(&conn, None, seconds)
     };
     if paused.is_none() {
         return;
@@ -2507,8 +2786,8 @@ mod tests {
         db::set_setting(&conn, "roundingMinutes", "15").expect("setting");
         db::insert_test_running_entry(&conn, "running", &profile, 301, 12_000);
 
-        let stopped = stop_active(&conn).expect("stop");
-        assert_eq!(stopped, Some(900), "the caller gets back the seconds it closed");
+        let stopped = stop_active(&conn, None).expect("stop");
+        assert_eq!(stopped, Some(301), "the caller gets back the seconds it worked");
 
         let (ended_at, duration_sec, amount): (Option<String>, i64, i64) = conn
             .query_row(
@@ -2518,8 +2797,11 @@ mod tests {
             )
             .expect("entry");
         assert!(ended_at.is_some(), "the timer should be closed");
-        assert_eq!(duration_sec, 900, "301s rounds up to a 15 minute step");
-        assert_eq!(amount, 3_000, "900s at 120/hour is 3000 agorot");
+        assert_eq!(
+            duration_sec, 301,
+            "the stored duration is the time actually worked"
+        );
+        assert_eq!(amount, 3_000, "301s rounds up to 15 minutes, 3000 agorot");
     }
 
     #[test]
@@ -2528,7 +2810,7 @@ mod tests {
         let profile = db::active_profile_id(&conn);
         db::insert_test_running_entry(&conn, "running", &profile, 600, 10_000);
 
-        let _ = stop_active(&conn).expect("first stop");
+        let _ = stop_active(&conn, None).expect("first stop");
         let closed: (i64, i64) = conn
             .query_row(
                 "SELECT duration_sec, amount_agorot FROM entries WHERE id = 'running'",
@@ -2540,7 +2822,7 @@ mod tests {
             .expect("entry");
 
         assert_eq!(
-            stop_active(&conn).expect("second stop is a no-op"),
+            stop_active(&conn, None).expect("second stop is a no-op"),
             None,
             "nothing was running to close"
         );

@@ -66,6 +66,26 @@ export default function Projects() {
     }
   };
 
+  const toggleArchived = async (project: Project) => {
+    try {
+      await api.saveProject({
+        id: project.id,
+        name: project.name,
+        clientId: project.clientId,
+        description: project.description,
+        status: project.status,
+        hourlyRate: project.hourlyRate,
+        budget: project.budget,
+        color: project.color,
+        archived: !project.archived,
+      });
+      notify(project.archived ? "הפרויקט הוחזר לפעילים" : "הפרויקט הועבר לארכיון");
+      load();
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
   const remove = async (project: Project) => {
     if (!window.confirm(`למחוק את הפרויקט "${project.name}"? רשומות הזמן יישארו ביומן ללא שיוך.`))
       return;
@@ -192,6 +212,11 @@ export default function Projects() {
                         archived: project.archived,
                       })
                     }
+                  />
+                  <IconButton
+                    icon="archive"
+                    label={project.archived ? "החזרה לפעילים" : "העברה לארכיון"}
+                    onClick={() => void toggleArchived(project)}
                   />
                   <IconButton icon="trash" label="מחיקה" onClick={() => void remove(project)} />
                 </div>

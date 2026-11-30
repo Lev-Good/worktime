@@ -159,7 +159,7 @@ fn a_manual_pause_freezes_both_the_clock_and_the_amount() {
     let profile = db::active_profile_id(&conn);
     db::insert_test_running_entry(&conn, "run", &profile, 600, 36_000);
 
-    let worked = db::manual_pause(&conn).expect("paused");
+    let worked = db::manual_pause(&conn, None).expect("paused");
     assert!((600..=601).contains(&worked), "frozen at {worked}s");
     assert!(db::is_paused(&conn));
 
@@ -179,16 +179,16 @@ fn a_manual_pause_freezes_both_the_clock_and_the_amount() {
         )
         .expect("entry");
     assert_eq!((duration, amount), (duration_after, amount_after));
-    assert_eq!(db::manual_pause(&conn), None, "a second pause is a no-op");
+    assert_eq!(db::manual_pause(&conn, None), None, "a second pause is a no-op");
 }
 
 #[test]
 fn resume_without_a_pause_and_pause_without_a_timer_are_harmless() {
     let conn = db::test_connection();
-    assert_eq!(db::manual_resume(&conn), None);
-    assert_eq!(db::manual_pause(&conn), None);
+    assert_eq!(db::manual_resume(&conn, None), None);
+    assert_eq!(db::manual_pause(&conn, None), None);
     assert!(!db::is_paused(&conn));
-    assert_eq!(db::pause_active_entry(&conn, 60), None);
+    assert_eq!(db::pause_active_entry(&conn, None, 60), None);
 }
 
 #[test]
@@ -197,13 +197,13 @@ fn idle_pausing_rejects_non_positive_gaps_and_an_already_paused_timer() {
     let profile = db::active_profile_id(&conn);
     db::insert_test_running_entry(&conn, "run", &profile, 300, 10_000);
 
-    assert_eq!(db::pause_active_entry(&conn, 0), None);
-    assert_eq!(db::pause_active_entry(&conn, -90), None);
-    assert_eq!(db::pause_active_entry(&conn, 90), Some(90));
-    assert_eq!(db::pause_active_entry(&conn, 90), Some(180));
-    db::manual_pause(&conn);
+    assert_eq!(db::pause_active_entry(&conn, None, 0), None);
+    assert_eq!(db::pause_active_entry(&conn, None, -90), None);
+    assert_eq!(db::pause_active_entry(&conn, None, 90), Some(90));
+    assert_eq!(db::pause_active_entry(&conn, None, 90), Some(180));
+    db::manual_pause(&conn, None);
     assert_eq!(
-        db::pause_active_entry(&conn, 90),
+        db::pause_active_entry(&conn, None, 90),
         None,
         "a paused timer is not paused twice"
     );

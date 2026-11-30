@@ -156,6 +156,17 @@ export type ImportSummary = {
   projectsCreated: number;
 };
 
+export type SearchHit = {
+  /** `entry`, `client`, `project`, `expense` or `payment`. */
+  kind: string;
+  id: string;
+  title: string;
+  subtitle: string;
+  date: string;
+  /** The screen that opens when the hit is chosen. */
+  view: string;
+};
+
 export type NotificationItem = {
   id: string;
   title: string;

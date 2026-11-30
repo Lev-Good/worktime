@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, listen } from "./lib/api";
 import { AppContext, type View } from "./lib/store";
 import { applyTheme } from "./lib/theme";
 import type {
   Bootstrap,
   Client,
+  Entry,
   LockStatus,
   NotificationItem,
   Project,
@@ -22,6 +23,7 @@ import Expenses from "./views/Expenses";
 import Notifications from "./views/Notifications";
 import Profiles from "./views/Profiles";
 import SettingsView from "./views/Settings";
+import SearchPalette from "./components/SearchPalette";
 
 const NAV: { view: View; label: string; icon: IconName; group: string }[] = [
   { view: "dashboard", label: "לוח בקרה", icon: "grid", group: "עבודה" },
@@ -52,6 +54,7 @@ const TITLES: Record<View, { title: string; sub: string }> = {
 export default function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [timer, setTimer] = useState<TimerSnapshot | null>(null);
+  const [timers, setTimers] = useState<Entry[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -64,6 +67,14 @@ export default function App() {
   const [unlocking, setUnlocking] = useState(false);
   const [lockError, setLockError] = useState<string | null>(null);
   const [showHint, setShowHint] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // While more than one timer runs, the per-second snapshot only carries the newest one, so
+  // the list is refreshed along with the clock.
+  const parallelRef = useRef(false);
+  useEffect(() => {
+    parallelRef.current = timers.length > 1;
+  }, [timers.length]);
 
   const notify = useCallback((text: string, tone: "ok" | "error" = "ok") => {
     setToast({ text, tone });
@@ -74,14 +85,16 @@ export default function App() {
       const next = await api.bootstrap();
       setBoot(next);
       setTimer(next.timer);
-      const [projectList, clientList, notificationList] = await Promise.all([
+      const [projectList, clientList, notificationList, runningList] = await Promise.all([
         api.projects(),
         api.clients(),
         api.notifications(),
+        api.runningTimers(),
       ]);
       setProjects(projectList);
       setClients(clientList);
       setNotifications(notificationList);
+      setTimers(runningList);
       setReloadKey((key) => key + 1);
     } catch (error) {
       const text = errorText(error);
@@ -133,7 +146,17 @@ export default function App() {
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
     const wire = async () => {
-      unlisteners.push(await listen<TimerSnapshot>("tick", (event) => setTimer(event.payload)));
+      unlisteners.push(
+        await listen<TimerSnapshot>("tick", (event) => {
+          setTimer(event.payload);
+          if (parallelRef.current) {
+            void api
+              .runningTimers()
+              .then(setTimers)
+              .catch(() => undefined);
+          }
+        })
+      );
       unlisteners.push(await listen("state-changed", () => void refreshAll()));
       unlisteners.push(
         await listen<string>("navigate", (event) => setView(event.payload as View))
@@ -143,6 +166,18 @@ export default function App() {
     void wire();
     return () => unlisteners.forEach((off) => off());
   }, [refreshAll]);
+
+  // Ctrl+K (and Cmd+K on a Mac keyboard) opens the global search from any screen.
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
@@ -163,6 +198,7 @@ export default function App() {
             profiles: boot.profiles,
             activeProfileId: boot.activeProfileId,
             timer,
+            timers,
             projects,
             clients,
             notifications,
@@ -172,7 +208,7 @@ export default function App() {
             navigate: setView,
           }
         : null,
-    [boot, timer, projects, clients, notifications, reloadKey, refreshAll, notify]
+    [boot, timer, timers, projects, clients, notifications, reloadKey, refreshAll, notify]
   );
 
   if (lock?.enabled && lock.locked) {
@@ -343,6 +379,16 @@ export default function App() {
             <button
               type="button"
               className="icon-btn"
+              title="חיפוש (Ctrl+K)"
+              aria-label="חיפוש בכל התוכנה"
+              onClick={() => setSearchOpen(true)}
+            >
+              <Icon name="search" size={17} />
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn"
               title="שעון צף"
               aria-label="שעון צף"
               onClick={async () => {
@@ -403,6 +449,13 @@ export default function App() {
             {view === "settings" && <SettingsView />}
           </div>
         </div>
+
+        <SearchPalette
+          open={searchOpen}
+          onClose={() => setSearchOpen(false)}
+          onPick={(next) => setView(next as View)}
+          notify={notify}
+        />
 
         {toast && (
           <div

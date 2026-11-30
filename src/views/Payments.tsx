@@ -116,17 +116,9 @@ export default function Payments() {
   const undoDelete = async () => {
     if (!deleted) return;
     try {
-      await api.savePayment({
-        clientId: deleted.clientId,
-        projectId: deleted.projectId,
-        amount: deleted.amount,
-        currency: deleted.currency,
-        rateToBase: deleted.rateToBase,
-        method: deleted.method,
-        note: deleted.note,
-        paidAt: deleted.paidAt,
-        markEntriesPaid: true,
-      });
+      // Restores the very same record (same amount, rate and note) and re-applies it to the
+      // hours it covered before it was deleted.
+      await api.restorePayment(deleted.id);
       setDeleted(null);
       notify("התשלום שוחזר");
       load();

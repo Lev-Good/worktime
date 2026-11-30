@@ -1237,6 +1237,25 @@ table.table {
   background: var(--surface-2);
 }
 
+/* Global-search results are buttons, so they inherit the text style of a row instead of the
+   browser's button styling. */
+button.list-row {
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  color: inherit;
+  font: inherit;
+}
+
+button.list-row:last-child {
+  border-bottom: none;
+}
+
+.list-row.is-active {
+  background: var(--surface-2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
 .list-main {
   flex: 1;
   min-width: 0;

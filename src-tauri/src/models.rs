@@ -449,6 +449,21 @@ pub struct ProfileInput {
     pub color: Option<String>,
 }
 
+/// One row in the global search: what was found, and which screen it belongs to.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    /// `entry`, `client`, `project`, `expense` or `payment`.
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    /// The stored timestamp the row is about, for sorting and for the date shown next to it.
+    pub date: String,
+    /// The screen to open when the hit is chosen.
+    pub view: String,
+}
+
 fn default_true() -> bool {
     true
 }

@@ -15,6 +15,7 @@ import {
   Stat,
   Textarea,
 } from "../components/ui";
+import { Icon } from "../components/Icon";
 import {
   fmtDate,
   fmtMoney,
@@ -56,6 +57,8 @@ export default function Expenses() {
   const [items, setItems] = useState<Expense[]>([]);
   const [draft, setDraft] = useState<ExpenseInput | null>(null);
   const [saving, setSaving] = useState(false);
+  // Kept after a delete so the row can be brought back from the trash.
+  const [deleted, setDeleted] = useState<Expense | null>(null);
 
   const activeCurrency = profiles.find((profile) => profile.isActive)?.currency || currency;
 
@@ -110,7 +113,20 @@ export default function Expenses() {
       return;
     try {
       await api.deleteExpense(expense.id);
+      setDeleted(expense);
       notify("ההוצאה נמחקה");
+      load();
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
+  const undoDelete = async () => {
+    if (!deleted) return;
+    try {
+      await api.restoreExpense(deleted.id);
+      setDeleted(null);
+      notify("ההוצאה שוחזרה");
       load();
     } catch (error) {
       notify(errorText(error), "error");
@@ -143,6 +159,21 @@ export default function Expenses() {
           </Button>
         </div>
       </div>
+
+      {deleted && (
+        <div className="note">
+          <Icon name="info" size={16} />
+          <span>
+            נמחקה הוצאה של {fmtMoney(deleted.amount, activeCurrency)}. הרווח החודשי חושב מחדש.
+          </span>
+          <Button size="sm" variant="soft" onClick={() => void undoDelete()}>
+            בטל מחיקה
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setDeleted(null)}>
+            סגור
+          </Button>
+        </div>
+      )}
 
       <div className="grid grid-3">
         <Stat

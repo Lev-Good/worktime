@@ -189,6 +189,23 @@ export default function SettingsView() {
     }
   };
 
+  // A ready-made sheet for Excel: the same columns the importer understands, so a user can
+  // start from a working example instead of guessing the header names.
+  const downloadTemplate = () => {
+    const rows = [
+      "תאריך,התחלה,סיום,פרויקט,לקוח,תיאור,תגית,לחיוב,תעריף",
+      "29/11/2026,09:00,11:30,אתר תדמית,חברת דוגמה,עיצוב מסך הבית,פיתוח,כן,250",
+      "29/11/2026,13:00,,,חברת דוגמה,פגישת התנעה,פגישות,כן,",
+    ];
+    const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "worktime-template.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
   const importCsv = async (file: File) => {
     setImporting(true);
     try {
@@ -323,7 +340,7 @@ export default function SettingsView() {
               step={0.5}
               onSave={(value) => void save("dailyGoalHours", String(value))}
             />
-            <Field label="עיגול דקות" hint="מעגל את משך הרשומה כלפי מעלה">
+            <Field label="עיגול דקות" hint="הזמן שמחויב מעגל כלפי מעלה; משך העבודה נשמר כלשונו">
               <Select
                 value={settingString(local, "roundingMinutes", "0")}
                 options={[
@@ -336,6 +353,60 @@ export default function SettingsView() {
                 onChange={(event) => void save("roundingMinutes", event.target.value)}
               />
             </Field>
+            <NumberSetting
+              label="מינימום חיוב לרשומה (דקות)"
+              hint="שיחה של 5 דקות תחויב כחצי שעה. 0 מבטל"
+              value={settingNumber(local, "billingMinimumMinutes", 0)}
+              min={0}
+              max={240}
+              onSave={(value) => void save("billingMinimumMinutes", String(value))}
+            />
+            <NumberSetting
+              label="תוספת שעות לילה (מכפיל)"
+              hint="1 = ללא תוספת. 1.5 = שעת לילה נחשבת שעה וחצי"
+              value={settingNumber(local, "billingNightMultiplier", 1)}
+              min={1}
+              max={3}
+              step={0.05}
+              onSave={(value) => void save("billingNightMultiplier", String(value))}
+            />
+            <NumberSetting
+              label="תוספת סופ״ש (מכפיל)"
+              hint="חל על שעות שישי ושבת. 1 = ללא תוספת"
+              value={settingNumber(local, "billingWeekendMultiplier", 1)}
+              min={1}
+              max={3}
+              step={0.05}
+              onSave={(value) => void save("billingWeekendMultiplier", String(value))}
+            />
+            <Field label="שעת לילה — התחלה" hint="בשעון המקומי">
+              <Input
+                type="time"
+                value={settingString(local, "billingNightFrom", "22:00")}
+                onChange={(event) =>
+                  setLocal((current) => ({ ...current, billingNightFrom: event.target.value }))
+                }
+                onBlur={() => void save("billingNightFrom", settingString(local, "billingNightFrom", "22:00"))}
+              />
+            </Field>
+            <Field label="שעת לילה — סוף" hint="אפשר לחצות חצות">
+              <Input
+                type="time"
+                value={settingString(local, "billingNightTo", "06:00")}
+                onChange={(event) =>
+                  setLocal((current) => ({ ...current, billingNightTo: event.target.value }))
+                }
+                onBlur={() => void save("billingNightTo", settingString(local, "billingNightTo", "06:00"))}
+              />
+            </Field>
+            <NumberSetting
+              label="טיימרים במקביל"
+              hint="כמה טיימרים אפשר להריץ בו זמנית (1–4)"
+              value={settingNumber(local, "maxParallelTimers", 2)}
+              min={1}
+              max={4}
+              onSave={(value) => void save("maxParallelTimers", String(value))}
+            />
             <NumberSetting
               label="סגירה אוטומטית (שעות)"
               hint="טיימר שנשכח ייסגר אחרי מספר השעות הזה"
@@ -580,6 +651,9 @@ export default function SettingsView() {
             >
               ייבוא שעות מ-CSV
             </Button>
+            <Button variant="ghost" icon="download" onClick={downloadTemplate}>
+              הורדת תבנית לייבוא
+            </Button>
             <input
               ref={restoreInput}
               type="file"
@@ -735,6 +809,68 @@ export default function SettingsView() {
         </div>
       </Card>
       </div>
+
+      <Card
+        title="ייבוא מאקסל"
+        subtitle="מהנתונים של התוכנה הקודמת או מקובץ שעבדתם עליו — בלי להקליד שוב"
+        actions={
+          <Button size="sm" variant="soft" icon="download" onClick={downloadTemplate}>
+            תבנית לדוגמה
+          </Button>
+        }
+      >
+        <div className="grid grid-2" style={{ gap: 20 }}>
+          <div className="stack" style={{ gap: 10 }}>
+            <span className="section-title">איך מכינים את האקסל</span>
+            <ol className="muted small" style={{ margin: 0, paddingInlineStart: 20, lineHeight: 1.9 }}>
+              <li>שורה ראשונה = שמות העמודות. הסדר לא חשוב, והשמות בעברית או באנגלית.</li>
+              <li>
+                עמודות נתמכות: <span className="mono">תאריך</span> (חובה),{" "}
+                <span className="mono">התחלה</span>, <span className="mono">סיום</span>,{" "}
+                <span className="mono">משך</span>, <span className="mono">פרויקט</span>,{" "}
+                <span className="mono">לקוח</span>, <span className="mono">תיאור</span>,{" "}
+                <span className="mono">תגית</span>, <span className="mono">לחיוב</span>,{" "}
+                <span className="mono">תעריף</span>.
+              </li>
+              <li>
+                תאריך בפורמט <span className="mono">29/11/2026</span> (גם{" "}
+                <span className="mono">2026-11-29</span> עובד), ואפשר לכתוב תאריך ושעה בתא אחד:{" "}
+                <span className="mono">29/11/2026 09:00</span>.
+              </li>
+              <li>
+                במקום שעת סיום אפשר לתת משך: <span className="mono">1:30</span> או שעות עשרוניות{" "}
+                <span className="mono">1.5</span>.
+              </li>
+              <li>
+                ב-Excel: קובץ ← שמירה בשם ← סוג <span className="mono">CSV UTF-8</span>. אפשר גם
+                לייצא מאקסל עם נקודה-פסיק כמפריד — התוכנה מזהה לבד.
+              </li>
+              <li>בחזרה לכאן: גיבוי ושחזור ← ייבוא שעות מ-CSV.</li>
+            </ol>
+          </div>
+
+          <div className="stack" style={{ gap: 10 }}>
+            <span className="section-title">מה קורה לייבוא</span>
+            <ul className="muted small" style={{ margin: 0, paddingInlineStart: 20, lineHeight: 1.9 }}>
+              <li>כל שורה הופכת לרשומת זמן בפרופיל הפעיל; שעה בלי סיום נחשבת רשומה פתוחה.</li>
+              <li>לקוחות ופרויקטים שנמצאים בקובץ אך לא בתוכנה נוצרים אוטומטית ומקושרים.</li>
+              <li>
+                עמודת <span className="mono">תעריף</span> קובעת את מחיר הרשומה; בלי עמודה כזו
+                משתמשים בתעריף של הפרויקט, הלקוח או הפרופיל.
+              </li>
+              <li>שורות שחופפות לרשומות קיימות מדולגות, כך שאותו קובץ אפשר לייבא פעמיים בלי כפילות.</li>
+              <li>ההודעה בסיום מפרטת כמה יובאו, כמה דולגו וכמה לקוחות ופרויקטים נוצרו.</li>
+            </ul>
+            <div className="note">
+              <Icon name="info" size={16} />
+              <span>
+                הייצוא הקיים (דוחות ← ייצוא CSV) משתמש באותן עמודות, ולכן קובץ שיוצא מהתוכנה
+                יכול לחזור אליה.
+              </span>
+            </div>
+          </div>
+        </div>
+      </Card>
 
       <Card
         title="עדכוני גרסה"

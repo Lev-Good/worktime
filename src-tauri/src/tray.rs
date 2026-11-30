@@ -524,7 +524,7 @@ pub(crate) fn toggle_timer(app: &AppHandle) {
             > 0
     };
     if running {
-        let _ = commands::stop_timer(app.clone(), app.state::<AppState>());
+        let _ = commands::stop_timer(app.clone(), app.state::<AppState>(), None);
     } else {
         let project_id = {
             let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -538,7 +538,7 @@ pub(crate) fn toggle_timer(app: &AppHandle) {
             )
             .ok()
         };
-        let _ = commands::start_timer(app.clone(), app.state::<AppState>(), project_id, None);
+        let _ = commands::start_timer(app.clone(), app.state::<AppState>(), project_id, None, None);
     }
 }
 
@@ -553,6 +553,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             app.clone(),
             app.state::<AppState>(),
             Some(project_id.to_string()),
+            None,
             None,
         );
         return;
@@ -572,9 +573,9 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
                 db::is_paused(&conn)
             };
             if paused {
-                let _ = commands::resume_timer(app.clone(), app.state::<AppState>());
+                let _ = commands::resume_timer(app.clone(), app.state::<AppState>(), None);
             } else {
-                let _ = commands::pause_timer(app.clone(), app.state::<AppState>());
+                let _ = commands::pause_timer(app.clone(), app.state::<AppState>(), None);
             }
         }
         "continue_last" => {

@@ -150,7 +150,8 @@ pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute_batch(
-        "DELETE FROM entries; DELETE FROM payments; DELETE FROM expenses; DELETE FROM projects; DELETE FROM clients; DELETE FROM notifications; DELETE FROM profiles;",
+        "DELETE FROM entries; DELETE FROM payments; DELETE FROM expenses; DELETE FROM projects; DELETE FROM clients; DELETE FROM notifications; DELETE FROM profiles;
+         DELETE FROM entries_trash; DELETE FROM payments_trash; DELETE FROM expenses_trash;",
     )
     .map_err(|e| e.to_string())?;
 

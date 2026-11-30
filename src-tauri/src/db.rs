@@ -6,7 +6,7 @@ use std::path::Path;
 /// The schema version this build writes. Every database — brand new or years old — reaches
 /// it by running the same steps, so a fresh install and an upgrade end up identical and the
 /// upgrade path is exercised by every test run.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// Minutes without keyboard or mouse input after which a running timer stops charging,
 /// until the user is back. `0` turns the idle pause off.
@@ -23,6 +23,14 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("idlePauseMinutes", "15"),
     ("notificationsEnabled", "true"),
     ("roundingMinutes", "0"),
+    // Billing policy: a minimum for short entries, and what a night or weekend hour is worth.
+    ("billingMinimumMinutes", "0"),
+    ("billingNightFrom", "22:00"),
+    ("billingNightTo", "06:00"),
+    ("billingNightMultiplier", "1"),
+    ("billingWeekendMultiplier", "1"),
+    // How many timers may run at once. 1 keeps the classic behaviour.
+    ("maxParallelTimers", "2"),
     ("autoStopHours", "12"),
     ("floatingEnabled", "false"),
     ("floatingSeconds", "true"),
@@ -233,14 +241,156 @@ pub fn worked_seconds(elapsed_sec: i64, paused_sec: i64) -> i64 {
     (elapsed_sec.max(0) - paused_sec.max(0)).max(0)
 }
 
+/// `HH:MM` as minutes from midnight, with a fallback for a setting that was typed wrong.
+fn clock_minutes(value: &str, fallback: u32) -> u32 {
+    let mut parts = value.trim().split(':');
+    let hours: u32 = match parts.next().and_then(|v| v.trim().parse().ok()) {
+        Some(hours) if hours < 24 => hours,
+        _ => return fallback,
+    };
+    let minutes: u32 = parts
+        .next()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|minutes| *minutes < 60)
+        .unwrap_or(0);
+    hours * 60 + minutes
+}
+
+/// The billing policy the settings currently describe.
+pub fn billing_rules(conn: &Connection) -> crate::core::BillingRules {
+    crate::core::BillingRules {
+        rounding_minutes: setting_i64(conn, "roundingMinutes", 0),
+        minimum_minutes: setting_i64(conn, "billingMinimumMinutes", 0),
+        night_from: clock_minutes(&setting_or(conn, "billingNightFrom", "22:00"), 22 * 60),
+        night_to: clock_minutes(&setting_or(conn, "billingNightTo", "06:00"), 6 * 60),
+        night_multiplier: setting_f64(conn, "billingNightMultiplier", 1.0),
+        weekend_multiplier: setting_f64(conn, "billingWeekendMultiplier", 1.0),
+    }
+}
+
+/// What `worked` seconds of `started_at..ended_at` are worth under the current policy.
+///
+/// The stored stamps are UTC, and the policy speaks about local nights and weekends, so the
+/// two are converted here, in one place. An unreadable stamp falls back to plain arithmetic.
+pub fn price_amount(
+    conn: &Connection,
+    started_at: &str,
+    ended_at: &str,
+    worked: i64,
+    rate_agorot: i64,
+) -> i64 {
+    let rules = billing_rules(conn);
+    let local = |stamp: &str| {
+        parse_local(stamp).map(|at| Local.from_utc_datetime(&at).naive_local())
+    };
+    match (local(started_at), local(ended_at)) {
+        (Some(started), Some(ended)) => {
+            crate::core::billable_amount(worked, started, ended, rate_agorot, &rules)
+        }
+        _ => amount_agorot(worked, rate_agorot),
+    }
+}
+
 /// Rounds a duration up to the nearest whole `rounding_minutes` step.
 /// `0` (or any non-positive value) leaves the duration unchanged.
+///
+/// The pricing path goes through `core::round_up_seconds`; this stays as the database-side
+/// spelling of the same rule, which its own tests pin down.
+#[allow(dead_code)]
 pub fn round_seconds(seconds: i64, rounding_minutes: i64) -> i64 {
     let step = rounding_minutes * 60;
     if step <= 0 {
         return seconds;
     }
     ((seconds + step - 1) / step) * step
+}
+
+/// The column names of a table, in the order they were created. Used by the trash helpers so
+/// a row is copied column-for-column without listing the schema twice.
+fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let mut columns = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
+            columns = rows.flatten().collect();
+        }
+    }
+    columns
+}
+
+/// Moves a row out of the live table and into its `_trash` counterpart.
+///
+/// Deleting by moving means every existing query keeps working untouched: a deleted entry is
+/// simply not in `entries` any more, while the exact row — id, amounts, payment link — waits
+/// in `entries_trash` for an undo.
+pub fn archive_row(conn: &Connection, table: &str, id: &str) -> Result<(), String> {
+    let columns = table_columns(conn, table);
+    let listed = columns.join(", ");
+    let trash = format!("{table}_trash");
+    let moved = conn
+        .execute(
+            &format!(
+                "INSERT INTO {trash} ({listed}, deleted_at) SELECT {listed}, ?1 FROM {table} WHERE id = ?2"
+            ),
+            params![now_str(), id],
+        )
+        .map_err(|e| e.to_string())?;
+    if moved == 0 {
+        return Err("הרשומה לא נמצאה".into());
+    }
+    conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Puts an archived row back exactly as it was, id included, so undo is not a re-creation
+/// that loses its rate, its amount or whether it was already paid.
+pub fn restore_row(conn: &Connection, table: &str, id: &str) -> Result<(), String> {
+    let columns = table_columns(conn, table);
+    let listed = columns.join(", ");
+    let trash = format!("{table}_trash");
+    let moved = conn
+        .execute(
+            &format!("INSERT INTO {table} ({listed}) SELECT {listed} FROM {trash} WHERE id = ?1"),
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+    if moved == 0 {
+        return Err("אין רשומה לשחזר".into());
+    }
+    conn.execute(&format!("DELETE FROM {trash} WHERE id = ?1"), params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Restores a payment and re-applies it to the entries it can cover, so the debt and the
+/// ledger agree again after an undo.
+pub fn restore_payment(conn: &Connection, id: &str) -> Result<(), String> {
+    restore_row(conn, "payments", id)?;
+    let row: Option<(String, Option<String>, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT profile_id, client_id, project_id, base_amount_agorot FROM payments
+             WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((profile_id, client_id, project_id, amount)) = row {
+        conn.execute(
+            "UPDATE entries SET paid = 0, payment_id = NULL WHERE payment_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        settle_entries(
+            conn,
+            &profile_id,
+            id,
+            client_id.as_deref(),
+            project_id.as_deref(),
+            amount,
+        )?;
+    }
+    Ok(())
 }
 
 fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
@@ -270,6 +420,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             6 => to_utc_timestamps(conn)?,
             7 => add_expenses(conn)?,
             8 => add_currency_columns(conn)?,
+            9 => add_trash_tables(conn)?,
             // A version this build does not know cannot be migrated forward safely.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
@@ -649,6 +800,18 @@ fn add_currency_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Version 10: deleted rows are moved aside instead of vanishing, so an accidental delete can
+/// be undone from the same screen that made it.
+fn add_trash_tables(conn: &Connection) -> rusqlite::Result<()> {
+    for table in ["entries", "payments", "expenses"] {
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table}_trash AS SELECT * FROM {table} WHERE 0;
+             ALTER TABLE {table}_trash ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';"
+        ))?;
+    }
+    Ok(())
+}
+
 fn seed(conn: &Connection) -> rusqlite::Result<()> {
     for (key, value) in DEFAULT_SETTINGS {
         conn.execute(
@@ -763,30 +926,29 @@ pub fn active_profile_id(conn: &Connection) -> String {
 /// Recomputes the duration of the running entry so every aggregate query stays
 /// a plain SUM over stored columns.
 pub fn sync_active_entry(conn: &Connection) {
-    let active: Option<(String, i64, String, i64, Option<String>)> = conn
-        .query_row(
-            "SELECT id, rate_agorot, started_at, paused_sec, paused_at FROM entries
-             WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten();
+    let mut open: Vec<(String, i64, String, i64, Option<String>)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, rate_agorot, started_at, paused_sec, paused_at FROM entries
+         WHERE ended_at IS NULL",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        }) {
+            open = rows.flatten().collect();
+        }
+    }
 
-    if let Some((id, rate_agorot, started_at, paused, paused_at)) = active {
+    for (id, rate_agorot, started_at, paused, paused_at) in open {
         // A manual pause freezes the clock where it stopped; the resume adds the whole gap
         // to `paused_sec`, so nothing is charged for it.
         if paused_at.is_some() {
-            return;
+            continue;
         }
         let elapsed = parse_local(&started_at)
             .map(|start| (now_utc() - start).num_seconds().max(0))
@@ -794,10 +956,9 @@ pub fn sync_active_entry(conn: &Connection) {
         // Suspended or idle time is kept out of the clock, not just out of the price: the
         // duration the user sees is the time actually worked.
         let worked = worked_seconds(elapsed, paused);
-        // The amount is priced the way stop_active will price it, rounding step included,
-        // so the number the user watches does not jump when the timer stops.
-        let billed = round_seconds(worked, setting_i64(conn, "roundingMinutes", 0));
-        let amount = amount_agorot(billed, rate_agorot);
+        // The amount is priced the way stopping will price it — rounding, minimum and the
+        // night/weekend premiums included — so the number the user watches does not jump.
+        let amount = price_amount(conn, &started_at, &now_str(), worked, rate_agorot);
         let _ = conn.execute(
             "UPDATE entries SET duration_sec = ?1, amount_agorot = ?2 WHERE id = ?3",
             params![worked, amount, id],
@@ -808,15 +969,16 @@ pub fn sync_active_entry(conn: &Connection) {
 /// Keeps `seconds` of the running entry out of the bill: the machine was suspended, or the
 /// user was away longer than allowed. Returns the new total of paused seconds, or `None`
 /// when no timer is running.
-pub fn pause_active_entry(conn: &Connection, seconds: i64) -> Option<i64> {
+pub fn pause_active_entry(conn: &Connection, id: Option<&str>, seconds: i64) -> Option<i64> {
     if seconds <= 0 {
         return None;
     }
     let active: Option<(String, i64)> = conn
         .query_row(
             "SELECT id, paused_sec FROM entries WHERE ended_at IS NULL AND paused_at IS NULL
+               AND (?1 IS NULL OR id = ?1)
              ORDER BY started_at DESC LIMIT 1",
-            [],
+            params![id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()
@@ -836,14 +998,14 @@ pub fn pause_active_entry(conn: &Connection, seconds: i64) -> Option<i64> {
 /// Freezes the running timer where it is — lunch, a phone call — without closing the entry.
 /// Returns the seconds it had worked when it was frozen, or `None` when no timer is running
 /// or it is already paused.
-pub fn manual_pause(conn: &Connection) -> Option<i64> {
+pub fn manual_pause(conn: &Connection, id: Option<&str>) -> Option<i64> {
     sync_active_entry(conn);
     let active: Option<(String, i64)> = conn
         .query_row(
             "SELECT id, duration_sec FROM entries
-             WHERE ended_at IS NULL AND paused_at IS NULL
+             WHERE ended_at IS NULL AND paused_at IS NULL AND (?1 IS NULL OR id = ?1)
              ORDER BY started_at DESC LIMIT 1",
-            [],
+            params![id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()
@@ -861,13 +1023,13 @@ pub fn manual_pause(conn: &Connection) -> Option<i64> {
 
 /// Ends a manual pause. The whole pause is added to `paused_sec`, so the resumed timer
 /// continues from the same worked duration it was frozen at.
-pub fn manual_resume(conn: &Connection) -> Option<i64> {
+pub fn manual_resume(conn: &Connection, id: Option<&str>) -> Option<i64> {
     let active: Option<(String, String, i64)> = conn
         .query_row(
             "SELECT id, paused_at, paused_sec FROM entries
-             WHERE ended_at IS NULL AND paused_at IS NOT NULL
+             WHERE ended_at IS NULL AND paused_at IS NOT NULL AND (?1 IS NULL OR id = ?1)
              ORDER BY started_at DESC LIMIT 1",
-            [],
+            params![id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -911,53 +1073,58 @@ pub fn auto_close_stale(conn: &Connection) {
     if limit <= 0 {
         return;
     }
-    let stale: Option<(String, String, i64, String, i64, Option<String>)> = conn
-        .query_row(
-            "SELECT id, started_at, rate_agorot, profile_id, paused_sec, paused_at FROM entries
-             WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten();
-
-    if let Some((id, started_at, rate_agorot, profile_id, paused, paused_at)) = stale {
-        if let Some(start) = parse_local(&started_at) {
-            let elapsed = (now_utc() - start).num_seconds();
-            if elapsed > limit * 3600 {
-                let end = start + Duration::seconds(limit * 3600);
-                // The limit is wall clock, so suspended time inside it is not charged — and a
-                // pause that is still open at that moment counts as unpaused time too.
-                let open_pause = paused_at
-                    .as_deref()
-                    .and_then(parse_local)
-                    .map(|at| (now_utc() - at).num_seconds().max(0))
-                    .unwrap_or(0);
-                let seconds = worked_seconds(limit * 3600, paused + open_pause);
-                let amount = amount_agorot(seconds, rate_agorot);
-                let _ = conn.execute(
-                    "UPDATE entries SET ended_at = ?1, duration_sec = ?2, amount_agorot = ?3 WHERE id = ?4",
-                    params![format_stamp(end), seconds, amount, id],
-                );
-                let _ = push_notification(
-                    conn,
-                    &profile_id,
-                    "טיימר נסגר אוטומטית",
-                    &format!("העבודה נמשכה מעל {} שעות ולכן נסגרה אוטומטית.", limit),
-                    "warning",
-                );
-            }
+    let mut open: Vec<(String, String, i64, String, i64, Option<String>)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, started_at, rate_agorot, profile_id, paused_sec, paused_at FROM entries
+         WHERE ended_at IS NULL",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        }) {
+            open = rows.flatten().collect();
         }
+    }
+
+    // Several timers may be open at once, so each is checked on its own rather than only the
+    // newest one hiding a forgotten timer behind it.
+    for (id, started_at, rate_agorot, profile_id, paused, paused_at) in open {
+        let start = match parse_local(&started_at) {
+            Some(start) => start,
+            None => continue,
+        };
+        let elapsed = (now_utc() - start).num_seconds();
+        if elapsed <= limit * 3600 {
+            continue;
+        }
+        let end = start + Duration::seconds(limit * 3600);
+        // The limit is wall clock, so suspended time inside it is not charged — and a
+        // pause that is still open at that moment counts as unpaused time too.
+        let open_pause = paused_at
+            .as_deref()
+            .and_then(parse_local)
+            .map(|at| (now_utc() - at).num_seconds().max(0))
+            .unwrap_or(0);
+        let seconds = worked_seconds(limit * 3600, paused + open_pause);
+        let ended_at = format_stamp(end);
+        let amount = price_amount(conn, &started_at, &ended_at, seconds, rate_agorot);
+        let _ = conn.execute(
+            "UPDATE entries SET ended_at = ?1, duration_sec = ?2, amount_agorot = ?3 WHERE id = ?4",
+            params![ended_at, seconds, amount, id],
+        );
+        let _ = push_notification(
+            conn,
+            &profile_id,
+            "טיימר נסגר אוטומטית",
+            &format!("העבודה נמשכה מעל {} שעות ולכן נסגרה אוטומטית.", limit),
+            "warning",
+        );
     }
 }
 
@@ -1117,12 +1284,17 @@ pub fn save_expense(
 }
 
 pub fn delete_expense(conn: &Connection, profile_id: &str, id: &str) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM expenses WHERE id = ?1 AND profile_id = ?2",
-        params![id, profile_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    let own: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM expenses WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if own == 0 {
+        return Err("ההוצאה לא נמצאה".into());
+    }
+    archive_row(conn, "expenses", id)
 }
 
 /// Every expense of the profile whose local day falls in `[from, to)`.
@@ -1240,7 +1412,14 @@ pub fn save_payment(
     if draft.mark_entries_paid {
         // Entries are priced in the profile's currency, so the settlement spends the
         // converted amount, not the foreign number the user typed.
-        let settled = settle_entries(conn, profile_id, payment_id, draft, base_agorot)?;
+        let settled = settle_entries(
+            conn,
+            profile_id,
+            payment_id,
+            draft.client_id,
+            draft.project_id,
+            base_agorot,
+        )?;
         return Ok((settled, base_agorot - settled));
     }
     Ok((0, 0))
@@ -1258,7 +1437,8 @@ fn settle_entries(
     conn: &Connection,
     profile_id: &str,
     payment_id: &str,
-    draft: &PaymentDraft,
+    client_id: Option<&str>,
+    project_id: Option<&str>,
     amount_agorot: i64,
 ) -> Result<i64, String> {
     let mut stmt = conn
@@ -1271,7 +1451,7 @@ fn settle_entries(
         )
         .map_err(|e| e.to_string())?;
     let rows: Vec<(String, i64)> = stmt
-        .query_map(params![profile_id, draft.client_id, draft.project_id], |row| {
+        .query_map(params![profile_id, client_id, project_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .map_err(|e| e.to_string())?
@@ -1301,9 +1481,8 @@ pub fn delete_payment(conn: &Connection, payment_id: &str) -> Result<(), String>
         params![payment_id],
     )
     .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM payments WHERE id = ?1", params![payment_id])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    // Kept in the trash rather than destroyed, so "בטל מחיקה" restores the same record.
+    archive_row(conn, "payments", payment_id)
 }
 
 /// How many other entries of the profile share any part of `[start, end)`.
@@ -1322,12 +1501,34 @@ pub fn overlapping_entries(
     // comparison happens on stored, normalised UTC stamps so the two cannot drift apart.
     let start = parse_local(start).map(format_stamp).unwrap_or_else(|| start.to_string());
     let end = parse_local(end).map(format_stamp).unwrap_or_else(|| end.to_string());
+    let id = entry_id.unwrap_or("");
+    // With several timers running at once the open rows overlap each other on purpose, so a
+    // clash check that counted them would refuse every edit. In that mode only finished
+    // entries can clash; the running time is still guarded while a single timer is used.
+    let open: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE profile_id = ?1 AND ended_at IS NULL",
+            params![profile_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if open > 1 {
+        return conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries
+                 WHERE profile_id = ?1 AND id <> ?2 AND started_at < ?3
+                   AND ended_at IS NOT NULL AND ended_at > ?4",
+                params![profile_id, id, end, start],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+    }
     conn.query_row(
         "SELECT COUNT(*) FROM entries
          WHERE profile_id = ?1 AND id <> ?2
            AND started_at < ?3
            AND COALESCE(ended_at, ?5) > ?4",
-        params![profile_id, entry_id.unwrap_or(""), end, start, now_str()],
+        params![profile_id, id, end, start, now_str()],
         |row| row.get(0),
     )
     .unwrap_or(0)
@@ -1423,7 +1624,7 @@ pub struct ImportReport {
 
 /// Splits one CSV line, honouring quoted fields and doubled quotes inside them, so a project
 /// called `אתר, גרסה 2` survives a round trip through Excel.
-fn csv_fields(line: &str) -> Vec<String> {
+fn csv_fields(line: &str, delimiter: char) -> Vec<String> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -1439,7 +1640,7 @@ fn csv_fields(line: &str) -> Vec<String> {
                 }
             }
             '"' => quoted = true,
-            ',' if !quoted => fields.push(std::mem::take(&mut current)),
+            ch if ch == delimiter && !quoted => fields.push(std::mem::take(&mut current)),
             _ => current.push(ch),
         }
     }
@@ -1461,6 +1662,34 @@ fn csv_time(raw: &str) -> Option<chrono::NaiveTime> {
         .find_map(|format| chrono::NaiveTime::parse_from_str(raw, format).ok())
 }
 
+/// Excel writes a comma in one locale and a semicolon in another, and a pasted table can be
+/// tab-separated. Whichever character shows up most in the header row is the one to split on.
+fn detect_delimiter(line: &str) -> char {
+    let candidates = [',', ';', '\t'];
+    candidates
+        .iter()
+        .map(|delimiter| (*delimiter, line.matches(*delimiter).count()))
+        .max_by_key(|(_, count)| *count)
+        .filter(|(_, count)| *count > 0)
+        .map(|(delimiter, _)| delimiter)
+        .unwrap_or(',')
+}
+
+/// Reads a date cell that may also carry its time (`2026-11-29 09:00`, `29/11/2026T09:00`),
+/// which is what an Excel column formatted as date-and-time looks like after an export.
+fn csv_datetime(raw: &str) -> Option<(chrono::NaiveDate, Option<chrono::NaiveTime>)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = match raw.split_once('T').or_else(|| raw.split_once(' ')) {
+        Some((date, time)) => (date.trim(), Some(time.trim())),
+        None => (raw, None),
+    };
+    let date = csv_date(date_part)?;
+    Some((date, time_part.and_then(csv_time)))
+}
+
 /// A duration cell may be `HH:MM:SS` (Toggl) or decimal hours (a hand-made sheet).
 fn csv_duration(raw: &str) -> Option<i64> {
     let raw = raw.trim();
@@ -1468,17 +1697,18 @@ fn csv_duration(raw: &str) -> Option<i64> {
         return None;
     }
     if raw.contains(':') {
-        let mut parts = raw.split(':').rev();
-        let seconds: i64 = parts.next()?.trim().parse().ok()?;
-        let minutes: i64 = parts
-            .next()
+        // `1:30` is an hour and a half, not a minute and a half — the two-part form Excel and
+        // Toggl write is hours:minutes. Only a three-part value has seconds.
+        let parts: Vec<&str> = raw.split(':').collect();
+        let numbers: Vec<i64> = parts
+            .iter()
             .map(|part| part.trim().parse().unwrap_or(0))
-            .unwrap_or(0);
-        let hours: i64 = parts
-            .next()
-            .map(|part| part.trim().parse().unwrap_or(0))
-            .unwrap_or(0);
-        return Some(hours * 3600 + minutes * 60 + seconds);
+            .collect();
+        return match numbers.as_slice() {
+            [hours, minutes] => Some(hours * 3600 + minutes * 60),
+            [hours, minutes, seconds, ..] => Some(hours * 3600 + minutes * 60 + seconds),
+            _ => None,
+        };
     }
     let hours: f64 = raw.replace(',', ".").parse().ok()?;
     if !hours.is_finite() || hours <= 0.0 {
@@ -1542,7 +1772,8 @@ pub fn import_entries_csv(
 ) -> Result<ImportReport, String> {
     let mut lines = raw.lines().filter(|line| !line.trim().is_empty());
     let header_line = lines.next().ok_or("הקובץ ריק")?;
-    let header: Vec<String> = csv_fields(header_line.trim_start_matches('\u{feff}'))
+    let delimiter = detect_delimiter(header_line);
+    let header: Vec<String> = csv_fields(header_line.trim_start_matches('\u{feff}'), delimiter)
         .iter()
         .map(|name| name.trim().to_lowercase())
         .collect();
@@ -1560,6 +1791,7 @@ pub fn import_entries_csv(
     let description_col = column(&["description", "task", "תיאור", "משימה"]);
     let billable_col = column(&["billable", "לחיוב"]);
     let tag_col = column(&["tags", "tag", "תגית", "סוג עבודה"]);
+    let rate_col = column(&["rate", "hourly rate", "תעריף", "תעריף שעתי"]);
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let mut report = ImportReport {
@@ -1570,7 +1802,7 @@ pub fn import_entries_csv(
     };
 
     for line in lines {
-        let fields = csv_fields(line);
+        let fields = csv_fields(line, delimiter);
         let cell = |index: Option<usize>| {
             index
                 .and_then(|index| fields.get(index))
@@ -1578,14 +1810,15 @@ pub fn import_entries_csv(
                 .unwrap_or_default()
         };
 
-        let date = match csv_date(&cell(Some(date_col))) {
-            Some(date) => date,
+        let (date, inline_start) = match csv_datetime(&cell(Some(date_col))) {
+            Some(parsed) => parsed,
             None => {
                 report.skipped += 1;
                 continue;
             }
         };
         let start = csv_time(&cell(start_col))
+            .or(inline_start)
             .unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default());
         let began = date.and_time(start);
         let ended = match (csv_time(&cell(end_col)), csv_duration(&cell(duration_col))) {
@@ -1644,17 +1877,27 @@ pub fn import_entries_csv(
             cell(billable_col).to_lowercase().as_str(),
             "" | "yes" | "true" | "1" | "כן"
         );
-        let rate = resolve_rate_agorot(
-            &tx,
-            project_id.as_deref(),
-            if client_id.is_empty() {
-                None
-            } else {
-                Some(client_id.as_str())
-            },
-            profile_id,
-        );
-        let amount = amount_agorot(seconds, rate);
+        // An explicit rate column wins: an import from another tool is meant to reproduce what
+        // was billed there, not what this profile charges today.
+        let typed_rate = cell(rate_col).replace(',', ".");
+        let rate = typed_rate
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(to_agorot)
+            .unwrap_or_else(|| {
+                resolve_rate_agorot(
+                    &tx,
+                    project_id.as_deref(),
+                    if client_id.is_empty() {
+                        None
+                    } else {
+                        Some(client_id.as_str())
+                    },
+                    profile_id,
+                )
+            });
+        let amount = price_amount(&tx, &started_at, &ended_at, seconds, rate);
         tx.execute(
             "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
                 ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
@@ -1905,7 +2148,7 @@ mod tests {
         insert_test_running_entry(&conn, "running", &profile, 3600, 36_000);
 
         assert_eq!(
-            pause_active_entry(&conn, 1800),
+            pause_active_entry(&conn, None, 1800),
             Some(1800),
             "the sleep is recorded on the running entry"
         );
@@ -1931,8 +2174,8 @@ mod tests {
     #[test]
     fn pausing_without_a_running_timer_does_nothing() {
         let conn = test_connection();
-        assert_eq!(pause_active_entry(&conn, 60), None);
-        assert_eq!(pause_active_entry(&conn, 0), None);
+        assert_eq!(pause_active_entry(&conn, None, 60), None);
+        assert_eq!(pause_active_entry(&conn, None, 0), None);
     }
 
     #[test]
@@ -2453,7 +2696,7 @@ mod v6_tests {
         let profile = active_profile_id(&conn);
         insert_test_running_entry(&conn, "e1", &profile, 3_600, 10_000);
 
-        assert_eq!(manual_pause(&conn), Some(3_600), "pause reports the frozen time");
+        assert_eq!(manual_pause(&conn, None), Some(3_600), "pause reports the frozen time");
         assert!(is_paused(&conn));
         let (frozen_work, paused_at) = running_values(&conn);
         assert_eq!(frozen_work, 0, "nothing has been paused yet besides this one");
@@ -2463,7 +2706,7 @@ mod v6_tests {
         sync_active_entry(&conn);
         assert_eq!(duration(&conn), 3_600, "a paused timer stands still");
 
-        assert!(manual_resume(&conn).is_some());
+        assert!(manual_resume(&conn, None).is_some());
         assert!(!is_paused(&conn));
         let (paused, paused_at) = running_values(&conn);
         assert_eq!(paused, 0, "a pause of no seconds costs no seconds");
@@ -2477,8 +2720,8 @@ mod v6_tests {
     #[test]
     fn pausing_nothing_and_resuming_nothing_are_harmless() {
         let conn = test_connection();
-        assert_eq!(manual_pause(&conn), None);
-        assert_eq!(manual_resume(&conn), None);
+        assert_eq!(manual_pause(&conn, None), None);
+        assert_eq!(manual_resume(&conn, None), None);
         assert!(!is_paused(&conn));
     }
 
@@ -2549,5 +2792,125 @@ mod v6_tests {
             .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
             .expect("count");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn csv_import_reads_an_excel_sheet_with_semicolons_and_a_typed_rate() {
+        let mut conn = test_connection();
+        let profile = active_profile_id(&conn);
+        let raw = "תאריך;משך;פרויקט;לקוח;תיאור;תעריף\n29/11/2026 09:00;1:30;אתר;לקוח א;עבודה;300\n";
+        let report = import_entries_csv(&mut conn, &profile, raw).expect("import");
+        assert_eq!(report.imported, 1, "semicolons and a date with a time are understood");
+
+        let (seconds, rate, amount): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT duration_sec, rate_agorot, amount_agorot FROM entries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("entry");
+        assert_eq!(seconds, 5_400, "an hour and a half from the duration column");
+        assert_eq!(rate, 30_000, "the sheet's own rate wins over the profile's");
+        assert_eq!(amount, 45_000);
+    }
+
+    #[test]
+    fn a_minimum_makes_a_short_entry_worth_a_whole_block() {
+        let conn = test_connection();
+        set_setting(&conn, "billingMinimumMinutes", "30").expect("minimum");
+        // 09:05 local, five minutes of work at 200 NIS an hour.
+        let amount = price_amount(
+            &conn,
+            "2026-11-29T07:00:00Z",
+            "2026-11-29T07:05:00Z",
+            300,
+            20_000,
+        );
+        assert_eq!(amount, 10_000, "five minutes still bills half an hour");
+    }
+
+    #[test]
+    fn a_deleted_entry_waits_in_the_trash_and_comes_back_unchanged() {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        conn.execute(
+            "INSERT INTO entries (id, profile_id, project_id, client_id, description, started_at,
+                ended_at, duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
+             VALUES ('gone', ?1, NULL, NULL, 'עבודה', '2026-11-29T07:00:00Z',
+                '2026-11-29T08:00:00Z', 3600, 20000, 20000, 1, 1, 'פיתוח', '2026-11-29T07:00:00Z')",
+            params![profile],
+        )
+        .expect("entry");
+
+        archive_row(&conn, "entries", "gone").expect("delete");
+        let live: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .expect("live");
+        let trashed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries_trash", [], |row| row.get(0))
+            .expect("trash");
+        assert_eq!((live, trashed), (0, 1), "the row is moved, not lost");
+
+        restore_row(&conn, "entries", "gone").expect("undo");
+        let row: (String, i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT description, duration_sec, rate_agorot, amount_agorot, tag
+                 FROM entries WHERE id = 'gone'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("restored");
+        assert_eq!(
+            row,
+            ("עבודה".into(), 3_600, 20_000, 20_000, "פיתוח".into()),
+            "the undo restores the same row, price and tag included"
+        );
+    }
+
+    #[test]
+    fn restoring_a_payment_settles_its_hours_again() {
+        let conn = test_connection();
+        let profile = active_profile_id(&conn);
+        conn.execute(
+            "INSERT INTO clients (id, profile_id, name, created_at)
+             VALUES ('c1', ?1, 'לקוח', '2026-11-01T00:00:00Z')",
+            params![profile],
+        )
+        .expect("client");
+        conn.execute(
+            "INSERT INTO entries (id, profile_id, client_id, description, started_at, ended_at,
+                duration_sec, rate_agorot, amount_agorot, billable, paid, created_at)
+             VALUES ('e1', ?1, 'c1', '', '2026-11-29T07:00:00Z', '2026-11-29T08:00:00Z',
+                3600, 20000, 20000, 1, 0, '2026-11-29T07:00:00Z')",
+            params![profile],
+        )
+        .expect("entry");
+        let draft = PaymentDraft {
+            client_id: Some("c1"),
+            project_id: None,
+            amount: 200.0,
+            currency: "ILS",
+            rate_to_base: 1.0,
+            method: "",
+            note: "",
+            paid_at: "2026-11-29T07:00:00",
+            mark_entries_paid: true,
+        };
+        save_payment(&conn, &profile, "pay1", &draft).expect("payment");
+        delete_payment(&conn, "pay1").expect("delete");
+        let paid_after_delete: i64 = conn
+            .query_row("SELECT paid FROM entries WHERE id = 'e1'", [], |row| row.get(0))
+            .expect("entry");
+        assert_eq!(paid_after_delete, 0, "deleting releases the hours");
+
+        restore_payment(&conn, "pay1").expect("undo");
+        let (paid, linked): (i64, String) = conn
+            .query_row(
+                "SELECT paid, payment_id FROM entries WHERE id = 'e1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("entry");
+        assert_eq!((paid, linked.as_str()), (1, "pay1"));
     }
 }

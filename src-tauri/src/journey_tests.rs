@@ -222,7 +222,7 @@ fn a_timer_paused_over_lunch_bills_only_the_time_that_was_worked() {
     )
     .expect("rate");
 
-    begin_entry(&conn, None, Some("עבודה".into()), String::new(), None).expect("start");
+    begin_entry(&conn, None, Some("עבודה".into()), String::new(), None, false).expect("start");
     // The computer was on for an hour before lunch.
     conn.execute(
         "UPDATE entries SET started_at = ?1",
@@ -230,7 +230,7 @@ fn a_timer_paused_over_lunch_bills_only_the_time_that_was_worked() {
     )
     .expect("age the entry");
 
-    assert_eq!(db::manual_pause(&conn), Some(3600), "frozen after an hour");
+    assert_eq!(db::manual_pause(&conn, None), Some(3600), "frozen after an hour");
     // Lunch lasted fifteen minutes.
     conn.execute(
         "UPDATE entries SET paused_at = ?1",
@@ -238,7 +238,7 @@ fn a_timer_paused_over_lunch_bills_only_the_time_that_was_worked() {
     )
     .expect("age the pause");
 
-    let paused = db::manual_resume(&conn).expect("resume");
+    let paused = db::manual_resume(&conn, None).expect("resume");
     assert_eq!(paused, 900, "the pause is recorded, not lost");
 
     let (worked, amount): (i64, i64) = conn
@@ -249,21 +249,21 @@ fn a_timer_paused_over_lunch_bills_only_the_time_that_was_worked() {
     assert_eq!(worked, 2_700, "an hour of work without the quarter hour of lunch");
     assert_eq!(amount, 7_500, "45 minutes at 100 an hour is 75 shekels");
 
-    let closed = stop_active(&conn).expect("stop").expect("an entry was closed");
+    let closed = stop_active(&conn, None).expect("stop").expect("an entry was closed");
     assert_eq!(closed, 2_700);
 }
 
 #[test]
 fn starting_a_second_timer_closes_the_first_one_instead_of_stacking() {
     let conn = db::test_connection();
-    begin_entry(&conn, None, Some("ראשון".into()), String::new(), None).expect("first");
+    begin_entry(&conn, None, Some("ראשון".into()), String::new(), None, false).expect("first");
     conn.execute(
         "UPDATE entries SET started_at = ?1",
         params![db::format_stamp(db::now_utc() - chrono::Duration::seconds(600))],
     )
     .expect("age");
 
-    begin_entry(&conn, None, Some("שני".into()), String::new(), None).expect("second");
+    begin_entry(&conn, None, Some("שני".into()), String::new(), None, false).expect("second");
 
     let (open, closed): (i64, i64) = conn
         .query_row(

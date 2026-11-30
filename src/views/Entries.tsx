@@ -72,8 +72,9 @@ export default function Entries() {
       offset: pageOffset,
     });
 
-  const visible = (rows: Entry[]) =>
-    rows.filter((entry) => entry.endedAt !== null || entry.id === timer.active?.id);
+  // Every open entry is shown, not only the newest one: with several timers running, hiding a
+  // row would make its time look lost from the journal.
+  const visible = (rows: Entry[]) => rows;
 
   // Every reload takes a ticket, so a slow answer from an older filter cannot overwrite the
   // list a newer one already produced.
@@ -142,8 +143,8 @@ export default function Entries() {
     if (!window.confirm("למחוק את הרשומה? אפשר יהיה לשחזר אותה מיד לאחר המחיקה.")) return;
     try {
       await api.deleteEntry(entry.id);
-      // An entry with no end is the running timer; it cannot be re-saved as a closed record.
-      setDeleted(entry.endedAt ? entry : null);
+      // The whole row waits in the trash, so the undo puts the same record back.
+      setDeleted(entry);
       notify("הרשומה נמחקה");
       load();
     } catch (error) {
@@ -152,17 +153,9 @@ export default function Entries() {
   };
 
   const undoDelete = async () => {
-    if (!deleted || !deleted.endedAt) return;
+    if (!deleted) return;
     try {
-      await api.saveEntry({
-        projectId: deleted.projectId,
-        description: deleted.description,
-        tag: deleted.tag,
-        startedAt: deleted.startedAt,
-        endedAt: deleted.endedAt,
-        billable: deleted.billable,
-        paid: deleted.paid,
-      });
+      await api.restoreEntry(deleted.id);
       setDeleted(null);
       notify("הרשומה שוחזרה");
       load();
