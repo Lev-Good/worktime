@@ -6,7 +6,7 @@ use std::path::Path;
 /// The schema version this build writes. Every database — brand new or years old — reaches
 /// it by running the same steps, so a fresh install and an upgrade end up identical and the
 /// upgrade path is exercised by every test run.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// Minutes without keyboard or mouse input after which a running timer stops charging,
 /// until the user is back. `0` turns the idle pause off.
@@ -43,6 +43,8 @@ pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("updateRepo", "Lev-Good/worktime"),
     ("backupEnabled", "false"),
     ("backupIntervalHours", "24"),
+    // How many automatic backups to keep before the oldest is removed.
+    ("backupKeep", "10"),
     ("gdriveClientId", ""),
     ("gdriveClientSecret", ""),
     ("gdriveFolderId", ""),
@@ -421,6 +423,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             7 => add_expenses(conn)?,
             8 => add_currency_columns(conn)?,
             9 => add_trash_tables(conn)?,
+            10 => add_query_indexes(conn)?,
             // A version this build does not know cannot be migrated forward safely.
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
@@ -810,6 +813,32 @@ fn add_trash_tables(conn: &Connection) -> rusqlite::Result<()> {
         ))?;
     }
     Ok(())
+}
+
+/// Version 11: the indexes the journal, the dashboard and the reports actually read by.
+///
+/// Without them a range query walks every entry ever recorded; with them it walks only the
+/// range. They cost a few hundred kilobytes and a little insert time, and they are what keeps
+/// the screens fast when a profile holds twenty thousand rows instead of four.
+fn add_query_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_entries_profile_started
+             ON entries(profile_id, started_at);
+         CREATE INDEX IF NOT EXISTS idx_entries_profile_open
+             ON entries(profile_id, ended_at);
+         CREATE INDEX IF NOT EXISTS idx_entries_client
+             ON entries(client_id);
+         CREATE INDEX IF NOT EXISTS idx_entries_project
+             ON entries(project_id);
+         CREATE INDEX IF NOT EXISTS idx_entries_payment
+             ON entries(payment_id);
+         CREATE INDEX IF NOT EXISTS idx_payments_profile_paid
+             ON payments(profile_id, paid_at);
+         CREATE INDEX IF NOT EXISTS idx_expenses_profile_spent
+             ON expenses(profile_id, spent_at);
+         CREATE INDEX IF NOT EXISTS idx_notifications_profile_created
+             ON notifications(profile_id, created_at);",
+    )
 }
 
 fn seed(conn: &Connection) -> rusqlite::Result<()> {

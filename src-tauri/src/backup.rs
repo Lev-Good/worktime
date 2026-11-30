@@ -136,6 +136,87 @@ fn array<'a>(payload: &'a Value, key: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
+/// What a backup file contains, as read without applying it anywhere. This is what "בדיקת
+/// גיבוי" reports: the file parses, it is a WorkTime backup, and every row that has a date
+/// carries a date the app can actually read.
+pub struct BackupCheck {
+    pub schema: i64,
+    pub exported_at: String,
+    pub profiles: i64,
+    pub clients: i64,
+    pub projects: i64,
+    pub entries: i64,
+    pub payments: i64,
+    pub expenses: i64,
+}
+
+fn rows<'a>(data: &'a Map<String, Value>, key: &str) -> Result<&'a [Value], String> {
+    match data.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(format!("השדה {key} בגיבוי אינו רשימה")),
+    }
+}
+
+/// Checks a backup without restoring it: a backup nobody opened is a hope, not a backup.
+pub fn inspect_json(raw: &str) -> Result<BackupCheck, String> {
+    let payload: Value =
+        serde_json::from_str(raw).map_err(|e| format!("קובץ הגיבוי אינו JSON תקין: {e}"))?;
+    if payload.get("app").and_then(Value::as_str) != Some("WorkTime") {
+        return Err("הקובץ אינו גיבוי של WorkTime".into());
+    }
+    let data = payload
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or("בגיבוי חסר החלק data")?;
+
+    let entries = rows(data, "entries")?;
+    for (index, row) in entries.iter().enumerate() {
+        let stamp = row.get("started_at").and_then(Value::as_str).unwrap_or("");
+        if crate::db::parse_local(stamp).is_none() {
+            return Err(format!(
+                "רשומת הזמן {} בגיבוי אינה ניתנת לקריאה (תאריך: {stamp})",
+                index + 1
+            ));
+        }
+    }
+    let payments = rows(data, "payments")?;
+    for (index, row) in payments.iter().enumerate() {
+        let stamp = row.get("paid_at").and_then(Value::as_str).unwrap_or("");
+        if crate::db::parse_local(stamp).is_none() {
+            return Err(format!(
+                "התשלום {} בגיבוי אינו ניתן לקריאה (תאריך: {stamp})",
+                index + 1
+            ));
+        }
+    }
+    let expenses = rows(data, "expenses")?;
+    for (index, row) in expenses.iter().enumerate() {
+        let stamp = row.get("spent_at").and_then(Value::as_str).unwrap_or("");
+        if crate::db::parse_local(stamp).is_none() {
+            return Err(format!(
+                "ההוצאה {} בגיבוי אינה ניתנת לקריאה (תאריך: {stamp})",
+                index + 1
+            ));
+        }
+    }
+
+    Ok(BackupCheck {
+        schema: payload.get("schema").and_then(Value::as_i64).unwrap_or(1),
+        exported_at: payload
+            .get("exportedAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        profiles: rows(data, "profiles")?.len() as i64,
+        clients: rows(data, "clients")?.len() as i64,
+        projects: rows(data, "projects")?.len() as i64,
+        entries: entries.len() as i64,
+        payments: payments.len() as i64,
+        expenses: expenses.len() as i64,
+    })
+}
+
 pub fn import_json(conn: &mut Connection, raw: &str) -> Result<(), String> {
     let payload: Value = serde_json::from_str(raw).map_err(|e| format!("קובץ הגיבוי אינו תקין: {e}"))?;
     if payload.get("app").and_then(|v| v.as_str()) != Some("WorkTime") {
@@ -492,6 +573,25 @@ mod tests {
         assert_eq!(
             owner, "p1",
             "a notification from before the upgrade still shows up after a restore"
+        );
+    }
+
+    #[test]
+    fn a_backup_can_be_checked_without_being_restored() {
+        let raw = r#"{"app":"WorkTime","schema":3,"exportedAt":"2026-11-30T10:00:00Z",
+            "data":{"profiles":[{"id":"p1"}],"clients":[],"projects":[],
+            "entries":[{"started_at":"2026-11-30T08:00:00Z"}],
+            "payments":[{"paid_at":"2026-11-30T09:00:00Z"}],"expenses":[]}}"#;
+        let check = inspect_json(raw).expect("a real backup is readable");
+        assert_eq!((check.entries, check.payments, check.profiles), (1, 1, 1));
+        assert_eq!(check.exported_at, "2026-11-30T10:00:00Z");
+
+        let broken = r#"{"app":"WorkTime","data":{"entries":[{"started_at":"לא תאריך"}]}}"#;
+        assert!(inspect_json(broken).is_err(), "a row with no readable date is caught");
+        assert!(inspect_json("{}").is_err(), "a file that is not a backup is refused");
+        assert!(
+            inspect_json("not json").is_err(),
+            "a truncated file cannot pass as a backup"
         );
     }
 }

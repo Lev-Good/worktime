@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  BackupCheck,
   BackupHealth,
   Bootstrap,
   BudgetForecastRow,
@@ -8,6 +9,7 @@ import type {
   Expense,
   ExpenseInput,
   LockStatus,
+  LocalBackup,
   ClientInput,
   Dashboard,
   DriveFile,
@@ -117,6 +119,9 @@ export const api = {
     invoke<string>("download_update", { url, signatureUrl }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   backupLocal: () => invoke<string>("backup_local"),
+  localBackups: () => invoke<LocalBackup[]>("list_local_backups"),
+  verifyBackup: (name: string) => invoke<BackupCheck>("verify_local_backup", { name }),
+  restoreLocalBackup: (name: string) => invoke<string>("restore_local_backup", { name }),
   showMain: (view?: string) => invoke<void>("show_main", { view: view ?? null }),
   quit: () => invoke<void>("quit_app"),
 

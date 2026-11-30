@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText } from "../lib/api";
 import { settingBoolean, settingNumber, settingString, useApp } from "../lib/store";
-import type { DriveStatus, LockStatus, Settings, UpdateInfo } from "../lib/types";
+import type { DriveStatus, LocalBackup, LockStatus, Settings, UpdateInfo } from "../lib/types";
 import { Badge, Button, Card, Field, Input, Select, Toggle } from "../components/ui";
 import { Icon } from "../components/Icon";
 import { CURRENCY_OPTIONS, clampNumber, fmtDateTime } from "../lib/format";
@@ -45,6 +45,7 @@ export default function SettingsView() {
   const { settings, currency, version, notify, refreshAll, reloadKey } = useApp();
   const [local, setLocal] = useState<Settings>(settings);
   const [drive, setDrive] = useState<DriveStatus | null>(null);
+  const [backups, setBackups] = useState<LocalBackup[]>([]);
   const [driveBusy, setDriveBusy] = useState(false);
   const [clientId, setClientId] = useState(settingString(settings, "gdriveClientId", ""));
   const [clientSecret, setClientSecret] = useState("");
@@ -75,6 +76,10 @@ export default function SettingsView() {
     api
       .driveStatus()
       .then((status) => alive && setDrive(status))
+      .catch(() => undefined);
+    api
+      .localBackups()
+      .then((files) => alive && setBackups(files))
       .catch(() => undefined);
     api
       .lockStatus()
@@ -151,12 +156,51 @@ export default function SettingsView() {
     }
   };
 
+  const loadBackups = () =>
+    api
+      .localBackups()
+      .then(setBackups)
+      .catch(() => undefined);
+
   const localBackup = async () => {
     try {
       const path = await api.backupLocal();
+      await loadBackups();
       notify(`גיבוי מקומי נשמר: ${path}`);
     } catch (error) {
       notify(errorText(error), "error");
+    }
+  };
+
+  // Reading a backup without restoring it: a backup nobody opened is a hope, not a backup.
+  const verifyBackup = async (name: string) => {
+    try {
+      const check = await api.verifyBackup(name);
+      notify(
+        `הגיבוי תקין · ${check.entries} רשומות זמן, ${check.clients} לקוחות, ${check.projects} פרויקטים, ${check.payments} תשלומים, ${check.expenses} הוצאות`
+      );
+    } catch (error) {
+      notify(errorText(error), "error");
+    }
+  };
+
+  const restoreFromHistory = async (name: string) => {
+    if (
+      !window.confirm(
+        `לשחזר את הגיבוי "${name}"? הנתונים הנוכחיים יוחלפו, וגיבוי שלהם יישמר אוטומטית.`
+      )
+    )
+      return;
+    setRestoring(true);
+    try {
+      const safety = await api.restoreLocalBackup(name);
+      await refreshAll();
+      await loadBackups();
+      notify(`הגיבוי שוחזר. גיבוי המצב הקודם: ${safety}`);
+    } catch (error) {
+      notify(errorText(error), "error");
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -682,6 +726,67 @@ export default function SettingsView() {
             </span>
           </div>
 
+          <div className="stack" style={{ gap: 8 }}>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <span className="section-title">היסטוריית גיבויים מקומיים ({backups.length})</span>
+              <Button size="sm" variant="ghost" icon="refresh" onClick={() => void loadBackups()}>
+                רענון
+              </Button>
+            </div>
+            {backups.length === 0 ? (
+              <p className="muted small">
+                עוד אין גיבויים מקומיים. כל גיבוי נשמר בתיקיית WorkTime עם תאריך בשם, וכאן אפשר
+                לחזור לנקודה מסוימת בזמן.
+              </p>
+            ) : (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>מתי</th>
+                      <th>קובץ</th>
+                      <th className="num">גודל</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {backups.map((backup) => (
+                      <tr key={backup.name}>
+                        <td className="nowrap">{backup.createdAt || "—"}</td>
+                        <td className="mono small">{backup.name}</td>
+                        <td className="num">{Math.max(1, Math.round(backup.size / 1024))} KB</td>
+                        <td>
+                          <div className="row-actions">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => void verifyBackup(backup.name)}
+                            >
+                              בדיקה
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="soft"
+                              icon="refresh"
+                              loading={restoring}
+                              onClick={() => void restoreFromHistory(backup.name)}
+                            >
+                              שחזור
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <span className="muted small">
+              נשמרות {settingNumber(local, "backupKeep", 10)} הגרסאות האחרונות; לפני כל שחזור
+              נשמר גם גיבוי "before-restore" של המצב שהיה, כדי שאפשר יהיה לחזור ממנו.
+            </span>
+          </div>
+
           <div className="divider" />
 
           <div className="row" style={{ alignItems: "flex-start", gap: 16 }}>
@@ -760,6 +865,14 @@ export default function SettingsView() {
                 value={settingNumber(local, "backupIntervalHours", 24)}
                 min={1}
                 onSave={(value) => void save("backupIntervalHours", String(value))}
+              />
+              <NumberSetting
+                label="גרסאות לשמירה"
+                hint="כמה גיבויים אוטומטיים לשמור לפני מחיקת הישן"
+                value={settingNumber(local, "backupKeep", 10)}
+                min={1}
+                max={100}
+                onSave={(value) => void save("backupKeep", String(value))}
               />
             </div>
           </div>

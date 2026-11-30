@@ -131,6 +131,24 @@ export type BudgetForecastRow = {
   daysUntilOver: number | null;
 };
 
+export type LocalBackup = {
+  name: string;
+  /** `30/11/2026 12:00`, empty when the name carries no timestamp. */
+  createdAt: string;
+  size: number;
+};
+
+export type BackupCheck = {
+  schema: number;
+  exportedAt: string;
+  profiles: number;
+  clients: number;
+  projects: number;
+  entries: number;
+  payments: number;
+  expenses: number;
+};
+
 export type BackupHealth = {
   enabled: boolean;
   driveConnected: boolean;
@@ -210,7 +228,6 @@ export type Report = {
   byClient: SummaryRow[];
   byProject: SummaryRow[];
   byTag: SummaryRow[];
-  entries: Entry[];
 };
 
 export type DayStat = { date: string; label: string; seconds: number };

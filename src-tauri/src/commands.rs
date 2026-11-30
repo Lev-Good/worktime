@@ -172,17 +172,23 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Bootst
 pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
     require_unlocked(&state)?;
     let conn = lock(&state);
-    db::sync_active_entry(&conn);
-    let profile = db::active_profile_id(&conn);
+    Ok(dashboard_for(&conn))
+}
+
+/// The dashboard numbers, free of Tauri, so the load test can time the same work the screen
+/// does.
+pub(crate) fn dashboard_for(conn: &Connection) -> Dashboard {
+    db::sync_active_entry(conn);
+    let profile = db::active_profile_id(conn);
 
     let (today_seconds, today_earnings) =
-        section_total(&conn, &profile, &db::today_start(), &db::today_end());
+        section_total(conn, &profile, &db::today_start(), &db::today_end());
     let (week_seconds, week_earnings) =
-        section_total(&conn, &profile, &db::week_start(), &db::today_end());
+        section_total(conn, &profile, &db::week_start(), &db::today_end());
     let (month_seconds, month_earnings) =
-        section_total(&conn, &profile, &db::month_start(), &db::today_end());
-    let today_expenses = db::expense_total(&conn, &profile, &db::today_start(), &db::today_end());
-    let month_expenses = db::expense_total(&conn, &profile, &db::month_start(), &db::today_end());
+        section_total(conn, &profile, &db::month_start(), &db::today_end());
+    let today_expenses = db::expense_total(conn, &profile, &db::today_start(), &db::today_end());
+    let month_expenses = db::expense_total(conn, &profile, &db::month_start(), &db::today_end());
 
     let unpaid_total: i64 = conn
         .query_row(
@@ -192,7 +198,7 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
             |row| row.get(0),
         )
         .unwrap_or(0);
-    let paid_total = paid_total(&conn, &profile);
+    let paid_total = paid_total(conn, &profile);
     let entries_today: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM entries WHERE profile_id = ?1 AND started_at BETWEEN ?2 AND ?3",
@@ -244,7 +250,7 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
         });
     }
 
-    Ok(Dashboard {
+    Dashboard {
         today_seconds,
         week_seconds,
         month_seconds,
@@ -263,7 +269,7 @@ pub fn dashboard(state: State<'_, AppState>) -> CmdResult<Dashboard> {
         active_projects,
         active_clients,
         week_days,
-    })
+    }
 }
 
 #[tauri::command]
@@ -1499,15 +1505,9 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
         }
     }
 
-    let mut entries = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(&format!(
-        "{ENTRY_SELECT} WHERE e.profile_id = ?1 AND e.started_at BETWEEN ?2 AND ?3
-         ORDER BY e.started_at ASC"
-    )) {
-        if let Ok(rows) = stmt.query_map(params![profile, from_ts, to_ts], map_entry) {
-            entries = rows.flatten().collect();
-        }
-    }
+    // The row list used to travel with the report, even though no screen read it: at twenty
+    // thousand entries that was megabytes of JSON built per view. The CSV export streams its
+    // own rows instead, and the screens use the paginated journal when they need entries.
 
     // Profit is what the report was missing: income minus the money spent to earn it.
     let total_expenses = db::expense_total(conn, &profile, &from_ts, &to_ts);
@@ -1527,7 +1527,6 @@ fn report_for(conn: &Connection, from: &str, to: &str) -> Report {
         by_client,
         by_project,
         by_tag,
-        entries,
     }
 }
 
@@ -1644,9 +1643,24 @@ mod report_tests {
 
 #[tauri::command]
 pub fn export_report_csv(app: AppHandle, state: State<'_, AppState>, from: String, to: String) -> CmdResult<String> {
-    let data = report(state, from, to)?;
+    require_unlocked(&state)?;
     let mut csv = String::from("\u{feff}תאריך,התחלה,סיום,לקוח,פרויקט,תיאור,שעות,תעריף,סכום,לחיוב,שולם\n");
-    for entry in &data.entries {
+    {
+        let conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        let mut stmt = conn
+            .prepare(&format!(
+                "{ENTRY_SELECT} WHERE e.profile_id = ?1 AND e.started_at BETWEEN ?2 AND ?3
+                 ORDER BY e.started_at ASC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![profile, db::range_start(&from), db::range_end(&to)],
+                map_entry,
+            )
+            .map_err(|e| e.to_string())?;
+        for entry in rows.flatten() {
         let hours = (entry.duration_sec as f64 / 3600.0 * 100.0).round() / 100.0;
         let row = [
             entry.started_at[..10].to_string(),
@@ -1671,11 +1685,12 @@ pub fn export_report_csv(app: AppHandle, state: State<'_, AppState>, from: Strin
                 .collect::<Vec<_>>()
                 .join(","),
         );
-        csv.push('\n');
+            csv.push('\n');
+        }
     }
 
     let dir = dirs_backup_dir(&app)?;
-    let path = dir.join(format!("worktime-report-{}-{}.csv", data.from, data.to));
+    let path = dir.join(format!("worktime-report-{from}-{to}.csv"));
     std::fs::write(&path, csv).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -1749,7 +1764,7 @@ pub fn export_payments_csv(
 #[tauri::command]
 pub fn restore_backup(app: AppHandle, json: String) -> CmdResult<String> {
     log::info!(target: "backup", "restoring from {} bytes", json.len());
-    let safety = write_local_backup(&app)?;
+    let safety = write_safety_backup(&app)?;
     {
         let state = app.state::<AppState>();
         let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -2281,16 +2296,21 @@ pub fn quit_app(app: AppHandle) {
 ///
 /// Used both by the manual backup button and by the Google Drive restore, which saves the
 /// current data here before replacing everything.
-pub(crate) fn write_local_backup(app: &AppHandle) -> CmdResult<String> {
+fn backups_dir(app: &AppHandle) -> CmdResult<std::path::PathBuf> {
+    let dir = dirs_backup_dir(app)?.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn write_backup_with_prefix(app: &AppHandle, prefix: &str) -> CmdResult<String> {
     let json = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         crate::backup::export_json(&conn)?
     };
-    let dir = dirs_backup_dir(app)?.join("backups");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = backups_dir(app)?;
     let path = dir.join(format!(
-        "worktime-{}.json",
+        "{prefix}-{}.json",
         Local::now().format("%Y%m%d-%H%M%S")
     ));
     std::fs::write(&path, json).map_err(|e| e.to_string())?;
@@ -2302,6 +2322,147 @@ pub(crate) fn write_local_backup(app: &AppHandle) -> CmdResult<String> {
     }
     log::info!(target: "backup", "local backup written to {}", path.display());
     Ok(path.to_string_lossy().to_string())
+}
+
+/// Keeps the newest `backupKeep` regular backups and removes older ones, so there is a
+/// history to go back to without the folder growing forever. Files written just before a
+/// restore are kept separately, because they are the way back from a wrong restore.
+fn prune_local_backups(app: &AppHandle) -> CmdResult<()> {
+    let keep = {
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::setting_i64(&conn, "backupKeep", 10).clamp(1, 100) as usize
+    };
+    let dir = backups_dir(app)?;
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("worktime-") && name.ends_with(".json"))
+                .unwrap_or(false)
+        })
+        .collect();
+    // Names carry a sortable timestamp, so lexical order is chronological order.
+    files.sort();
+    while files.len() > keep {
+        let oldest = files.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_local_backup(app: &AppHandle) -> CmdResult<String> {
+    let path = write_backup_with_prefix(app, "worktime")?;
+    prune_local_backups(app)?;
+    Ok(path)
+}
+
+/// The state of the data just before a restore, so restoring the wrong file is itself
+/// undoable.
+fn write_safety_backup(app: &AppHandle) -> CmdResult<String> {
+    write_backup_with_prefix(app, "before-restore")
+}
+
+/// `20261130-120000` in a backup file name as `30/11/2026 12:00`, for the history list.
+fn backup_display_time(name: &str) -> String {
+    let stem = name.trim_end_matches(".json");
+    let parts: Vec<&str> = stem.rsplit('-').take(2).collect();
+    if parts.len() != 2 {
+        return String::new();
+    }
+    let time = chrono::NaiveTime::parse_from_str(parts[0], "%H%M%S");
+    let date = chrono::NaiveDate::parse_from_str(parts[1], "%Y%m%d");
+    match (date, time) {
+        (Ok(date), Ok(time)) => format!(
+            "{} {}",
+            date.format("%d/%m/%Y"),
+            time.format("%H:%M")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Resolves a backup name inside the backups folder, refusing anything that could point
+/// somewhere else on disk.
+fn local_backup_path(app: &AppHandle, name: &str) -> CmdResult<std::path::PathBuf> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || !clean.ends_with(".json")
+    {
+        return Err("שם קובץ הגיבוי אינו תקין".into());
+    }
+    let path = backups_dir(app)?.join(clean);
+    if !path.is_file() {
+        return Err("קובץ הגיבוי לא נמצא".into());
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+pub fn list_local_backups(app: AppHandle) -> CmdResult<Vec<LocalBackup>> {
+    let dir = backups_dir(&app)?;
+    let mut files: Vec<LocalBackup> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".json") {
+                return None;
+            }
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            Some(LocalBackup {
+                created_at: backup_display_time(&name),
+                name,
+                size,
+            })
+        })
+        .collect();
+    // Newest first; the timestamp in the name is what the list sorts by.
+    files.sort_by(|a, b| b.name.cmp(&a.name));
+    Ok(files)
+}
+
+/// Opens a backup and reports what is inside it, without touching the live data.
+#[tauri::command]
+pub fn verify_local_backup(app: AppHandle, name: String) -> CmdResult<BackupCheck> {
+    let path = local_backup_path(&app, &name)?;
+    let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let check = crate::backup::inspect_json(&json)?;
+    Ok(BackupCheck {
+        schema: check.schema,
+        exported_at: check.exported_at,
+        profiles: check.profiles,
+        clients: check.clients,
+        projects: check.projects,
+        entries: check.entries,
+        payments: check.payments,
+        expenses: check.expenses,
+    })
+}
+
+/// Point-in-time restore: brings the data back to the moment a listed backup was written.
+/// The current state is saved first, so this too can be undone.
+#[tauri::command]
+pub fn restore_local_backup(app: AppHandle, name: String) -> CmdResult<String> {
+    let path = local_backup_path(&app, &name)?;
+    let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    // Never replace real data with a file that cannot be read back.
+    crate::backup::inspect_json(&json)?;
+    let safety = write_safety_backup(&app)?;
+    {
+        let state = app.state::<AppState>();
+        let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backup::import_json(&mut conn, &json)?;
+    }
+    broadcast(&app);
+    log::info!(target: "backup", "restored local backup {name}");
+    Ok(safety)
 }
 
 #[tauri::command]
@@ -2918,6 +3079,88 @@ mod tests {
         );
         assert_eq!(unavailable_seconds(3 * 3600, None, 15), 3 * 3600, "a whole sleep is skipped");
         assert_eq!(unavailable_seconds(0, Some(60 * 60_000), 15), 0, "a zero gap adds nothing");
+    }
+
+    /// The load test that answers "where does it break?" before a user does. Twenty thousand
+    /// entries is about two years of a busy freelancer; the bounds are deliberately loose so a
+    /// slow CI machine does not fail the build, while a lost index or an accidental full-table
+    /// scan in a screen query still does.
+    #[test]
+    fn twenty_thousand_entries_keep_the_screens_fast() {
+        let conn = db::test_connection();
+        let profile = db::active_profile_id(&conn);
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("date");
+
+        conn.execute_batch("BEGIN").expect("begin");
+        {
+            let mut stmt = conn
+                .prepare(
+                    "INSERT INTO entries (id, profile_id, description, started_at, ended_at,
+                        duration_sec, rate_agorot, amount_agorot, billable, paid, tag, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1800, 20000, 10000, 1, 0, 'פיתוח', ?4)",
+                )
+                .expect("insert statement");
+            for index in 0..20_000_i64 {
+                let began = day.and_hms_opt(0, 0, 0).unwrap() + chrono::Duration::minutes(index * 7);
+                let ended = began + chrono::Duration::minutes(30);
+                stmt.execute(rusqlite::params![
+                    format!("e{index}"),
+                    profile,
+                    format!("עבודה {index}"),
+                    db::format_stamp(began),
+                    db::format_stamp(ended)
+                ])
+                .expect("insert entry");
+            }
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+
+        let from = db::range_start("2026-01-01");
+        let to = db::range_end("2026-12-31");
+        let query = EntryQuery {
+            from: &from,
+            to: &to,
+            client_id: None,
+            project_id: None,
+            tag: None,
+            search: Some("עבודה 199"),
+            limit: 100,
+            offset: 0,
+        };
+
+        let started = std::time::Instant::now();
+        let page = entries_for(&conn, &profile, &query);
+        let list_ms = started.elapsed().as_millis();
+
+        let started = std::time::Instant::now();
+        let report = report_for(&conn, "2026-01-01", "2026-12-31");
+        let report_ms = started.elapsed().as_millis();
+
+        let started = std::time::Instant::now();
+        let dashboard = dashboard_for(&conn);
+        let dashboard_ms = started.elapsed().as_millis();
+
+        eprintln!(
+            "20k entries: journal page {list_ms} ms ({} matches), report {report_ms} ms, \
+             dashboard {dashboard_ms} ms",
+            page.total
+        );
+
+        assert_eq!(report.entry_count, 20_000, "the whole year is accounted for");
+        assert!(dashboard.today_seconds >= 0);
+        assert!(list_ms < 3_000, "the journal page must not scan 20k rows: {list_ms} ms");
+        assert!(report_ms < 3_000, "the report must stay aggregate SQL: {report_ms} ms");
+        assert!(dashboard_ms < 3_000, "the dashboard must stay fast: {dashboard_ms} ms");
+
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                   AND name = 'idx_entries_profile_started'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index lookup");
+        assert_eq!(indexed, 1, "the range index exists on an upgraded database too");
     }
 }
 

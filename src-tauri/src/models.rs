@@ -182,7 +182,6 @@ pub struct Report {
     /// Hours and money per work type, so "how much of the week is actually billable" is a
     /// number instead of a feeling.
     pub by_tag: Vec<SummaryRow>,
-    pub entries: Vec<Entry>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -447,6 +446,30 @@ pub struct ProfileInput {
     pub currency: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
+}
+
+/// One file in the local backup history, ready for a point-in-time restore.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalBackup {
+    pub name: String,
+    /// `30/11/2026 12:00`, or empty when the name does not carry a timestamp.
+    pub created_at: String,
+    pub size: u64,
+}
+
+/// What a backup file contains, read without restoring it.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupCheck {
+    pub schema: i64,
+    pub exported_at: String,
+    pub profiles: i64,
+    pub clients: i64,
+    pub projects: i64,
+    pub entries: i64,
+    pub payments: i64,
+    pub expenses: i64,
 }
 
 /// One row in the global search: what was found, and which screen it belongs to.

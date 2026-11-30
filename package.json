@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test:logic": "cargo test --manifest-path tools/billing-tests/Cargo.toml",
+    "check:ipc": "node scripts/check-ipc.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "icons": "node scripts/make-icons.mjs",
