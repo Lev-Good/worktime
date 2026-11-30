@@ -13,6 +13,11 @@ jobs:
   release:
     name: Build Windows installers
     runs-on: windows-latest
+    # `secrets` cannot be used inside an `if:` — that makes the whole workflow invalid, and
+    # every run fails before its first step. A boolean in env decides the step instead, and the
+    # key itself stays out of the build steps.
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -80,7 +85,7 @@ jobs:
       # Without the secret the release still publishes, but the in-app installer refuses to
       # run and points the user at this page instead.
       - name: Sign installers
-        if: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        if: env.HAS_SIGNING_KEY == 'true'
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
