@@ -1,6 +1,6 @@
 [package]
 name = "worktime"
-version = "1.1.0"
+version = "1.2.0"
 description = "WorkTime — ניהול זמן עבודה קומפקטי ל-Windows"
 authors = ["Lev-Good"]
 edition = "2021"

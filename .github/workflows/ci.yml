@@ -39,6 +39,10 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
+      # A button that invokes a command nobody registered fails only when a user clicks it.
+      - name: Check the frontend/backend command contract
+        run: npm run check:ipc
+
       - name: Test billing logic
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
