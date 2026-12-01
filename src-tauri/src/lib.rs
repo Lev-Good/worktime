@@ -36,26 +36,22 @@ const FLOATING_MARGIN: f64 = 28.0;
 const REACHABLE_WIDTH: f64 = 80.0;
 const REACHABLE_HEIGHT: f64 = 40.0;
 
-/// True when the end-to-end harness (`scripts/e2e`) started this process.
+/// Where a test run may write, or `Ok(None)` for a normal launch.
 ///
-/// The harness drives the real window over the WebView2 DevTools protocol, so it needs its own
-/// instance even while the user's WorkTime is open, and it must never touch the real database.
-pub fn e2e_mode() -> bool {
-    std::env::var("WORKTIME_E2E").map(|value| value == "1").unwrap_or(false)
-}
-
-/// The data folder the harness asked for, if any. Everything the app writes goes here, so a
-/// test run can be thrown away without leaving anything behind in the real profile.
-pub fn e2e_data_dir() -> Option<std::path::PathBuf> {
-    if !e2e_mode() {
-        return None;
+/// `scripts/e2e` drives the real window over the WebView2 DevTools protocol, so it sets
+/// `WORKTIME_E2E=1` and names a folder in `WORKTIME_DATA_DIR`. Test mode without a folder is an
+/// error, never a fallback: a run that quietly opened the real profile would read and rewrite
+/// the user's own database, which is the one thing this mode exists to prevent.
+pub fn e2e_data_dir() -> Result<Option<std::path::PathBuf>, String> {
+    if std::env::var("WORKTIME_E2E").ok().as_deref() != Some("1") {
+        return Ok(None);
     }
-    let dir = std::env::var("WORKTIME_DATA_DIR").ok()?;
+    let dir = std::env::var("WORKTIME_DATA_DIR").unwrap_or_default();
     let dir = dir.trim();
     if dir.is_empty() {
-        return None;
+        return Err("WORKTIME_E2E=1 requires WORKTIME_DATA_DIR".into());
     }
-    Some(std::path::PathBuf::from(dir))
+    Ok(Some(std::path::PathBuf::from(dir)))
 }
 
 /// The saved position of the floating clock, if it still lands on a connected monitor.
@@ -200,8 +196,9 @@ pub fn apply_hotkey(app: &AppHandle, enabled: bool) {
 pub fn run() {
     // A test instance has to coexist with the real one, so the single-instance guard is
     // skipped in that mode only.
+    let e2e = e2e_data_dir().ok().flatten().is_some();
     let mut builder = tauri::Builder::default();
-    if !e2e_mode() {
+    if !e2e {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::open_main(app, None);
         }));
@@ -239,7 +236,7 @@ pub fn run() {
             Some(vec!["--hidden"]),
         ))
         .setup(|app| {
-            let data_dir = match e2e_data_dir() {
+            let data_dir = match e2e_data_dir()? {
                 Some(dir) => dir,
                 None => app
                     .path()

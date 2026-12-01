@@ -1,22 +1,17 @@
 // End-to-end run against the real app window.
 //
-// The layers below the UI are covered by `cargo test`, and `check:ipc` proves the command
-// names line up — neither proves a button does what its label says. This runner starts the
-// real dev build with WebView2's DevTools port open, points it at a throwaway data folder and
-// lets a suite click through the window, so the UI, the IPC contract and SQLite are all
-// exercised together.
+// `cargo test` covers the layers below the UI and `check:ipc` proves the command names line up,
+// but neither proves a button does what its label says. This runner starts the dev build with
+// WebView2's DevTools port open, points it at a throwaway folder and lets suites click through
+// the window, so UI, IPC and SQLite are exercised together.
 //
-// What it deliberately does:
-//   * binds vite to 127.0.0.1:1420 (the devUrl baked into the debug build),
-//   * sets WORKTIME_E2E=1 so the app skips the single-instance guard and uses
-//     WORKTIME_DATA_DIR instead of %APPDATA%\com.levgood.worktime,
-//   * keeps its database, backups and log under one temporary folder and prints the path,
-//   * stops only the processes it started, by PID.
-//
-// What it does not do: touch the real profile, publish anything, or build an installer.
+// It sets WORKTIME_E2E=1 and WORKTIME_DATA_DIR, which the app treats as "test mode": the
+// single-instance guard is skipped and every file goes to that folder instead of the real
+// profile. It stops only the processes it started, by PID, and prints what to delete.
 
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { mainPage, sleep } from "./cdp.mjs";
@@ -28,11 +23,12 @@ const devPort = 1420;
 const devUrl = `http://localhost:${devPort}`;
 const runtime = join(tmpdir(), "worktime-e2e", String(Date.now()));
 const dataDir = join(runtime, "data");
+const suites = process.argv.slice(2).length ? process.argv.slice(2) : ["smoke", "project"];
 
 const log = [];
 let vite = null;
 let app = null;
-let cdpPort = null;
+let failures = 0;
 
 function start(file, args, options = {}) {
   const { echo, ...spawnOptions } = options;
@@ -52,30 +48,25 @@ function start(file, args, options = {}) {
   return child;
 }
 
-async function waitForHttp(url, timeoutMs = 60000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      await fetch(url, { signal: AbortSignal.timeout(1500) });
-      return;
-    } catch {
-      await sleep(250);
-    }
-  }
-  throw new Error(`הכתובת ${url} לא עלתה בזמן`);
-}
-
-async function portBusy(port) {
+async function reachable(url, timeoutMs = 1500) {
   try {
-    await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(700) });
+    await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     return true;
   } catch {
     return false;
   }
 }
 
+async function waitUntilReachable(url, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await reachable(url)) return;
+    await sleep(250);
+  }
+  throw new Error(`הכתובת ${url} לא עלתה בזמן`);
+}
+
 async function freePort() {
-  const { createServer } = await import("node:net");
   const server = createServer();
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   const { port } = server.address();
@@ -96,10 +87,35 @@ async function build() {
   if (code !== 0) throw new Error(`cargo build נכשל (${code}) — ראו את הפלט למעלה`);
 }
 
+async function runSuite(suite, cdpPort) {
+  console.log(`\n— ${suite} —`);
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [join(import.meta.dirname, `${suite}.test.mjs`)], {
+      cwd: root,
+      stdio: "inherit",
+      env: { ...process.env, WORKTIME_CDP_PORT: String(cdpPort), WORKTIME_DEV_URL: devUrl },
+    });
+    // A suite that forgets to close its socket must fail the run, not hang it.
+    const timer = setTimeout(() => {
+      console.error(`✘ ${suite} לא הסתיים בזמן — עוצר`);
+      spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+      done(1);
+    }, 180000);
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      done(code ?? 1);
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      done(1);
+    });
+  });
+}
+
 async function stopApp() {
   if (!app) return;
   // Ask the app to exit through its own command first, so the tray and the database are closed
-  // the same way they are for a user; fall back to the process tree if it does not answer.
+  // the way they are for a user; fall back to the process tree if it does not answer.
   try {
     const window = await mainPage({ timeoutMs: 3000 });
     await window.eval("window.__TAURI_INTERNALS__.invoke('quit_app')");
@@ -128,19 +144,17 @@ async function capture(name) {
   }
 }
 
-let failures = 0;
 try {
   await mkdir(dataDir, { recursive: true });
   await build();
 
-  if (await portBusy(devPort)) {
-    throw new Error(
-      `פורט ${devPort} תפוס — עצרו קודם שרת פיתוח (npm run dev) והריצו שוב`
-    );
+  // The debug build loads its devUrl, so this exact port has to be the one Vite listens on.
+  if (await reachable(`http://127.0.0.1:${devPort}/`, 700)) {
+    throw new Error(`פורט ${devPort} תפוס — עצרו קודם שרת פיתוח (npm run dev) והריצו שוב`);
   }
-  cdpPort = await freePort();
+  const cdpPort = await freePort();
   process.env.WORKTIME_CDP_PORT = String(cdpPort);
-  process.env.WORKTIME_DEV_URL = `http://localhost:${devPort}`;
+  process.env.WORKTIME_DEV_URL = devUrl;
   await writeFile(
     join(runtime, "connection.json"),
     JSON.stringify({ devUrl, cdpPort, dataDir }, null, 2)
@@ -154,43 +168,24 @@ try {
     String(devPort),
     "--strictPort",
   ]);
-  await waitForHttp(`http://127.0.0.1:${devPort}/`);
+  await waitUntilReachable(`http://127.0.0.1:${devPort}/`);
 
-  const env = {
-    ...process.env,
-    WORKTIME_E2E: "1",
-    WORKTIME_DATA_DIR: dataDir,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort}`,
-  };
-  app = start(binary, [], { cwd: tauriDir, env });
-  await waitForHttp(`http://127.0.0.1:${cdpPort}/json/version`);
+  app = start(binary, [], {
+    cwd: tauriDir,
+    env: {
+      ...process.env,
+      WORKTIME_E2E: "1",
+      WORKTIME_DATA_DIR: dataDir,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort}`,
+    },
+  });
+  await waitUntilReachable(`http://127.0.0.1:${cdpPort}/json/version`);
   await mainPage();
 
-  const suites = process.argv.slice(2);
-  for (const suite of suites.length ? suites : ["smoke"]) {
-    console.log(`\n— ${suite} —`);
-    const code = await new Promise((done) => {
-      const child = spawn(process.execPath, [join(import.meta.dirname, `${suite}.test.mjs`)], {
-        cwd: root,
-        stdio: "inherit",
-        env: { ...process.env, WORKTIME_CDP_PORT: String(cdpPort), WORKTIME_DEV_URL: devUrl },
-      });
-      // A suite that forgets to close its socket must fail the run, not hang it.
-      const timer = setTimeout(() => {
-        console.error(`✘ ${suite} לא הסתיים בזמן — עוצר`);
-        spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
-        done(1);
-      }, 180000);
-      child.on("exit", (value) => {
-        clearTimeout(timer);
-        done(value ?? 1);
-      });
-      child.on("error", () => {
-        clearTimeout(timer);
-        done(1);
-      });
-    });
-    if (code !== 0) {
+  // Suites run in order against the same app and database — a later suite sees what the
+  // earlier one created, like a person coming back to the app the next morning.
+  for (const suite of suites) {
+    if ((await runSuite(suite, cdpPort)) !== 0) {
       failures += 1;
       await capture(`failure-${suite}.png`);
     }
@@ -201,8 +196,7 @@ try {
 } finally {
   await stopApp();
   vite?.kill();
-  await mkdir(runtime, { recursive: true });
-  await writeFile(join(runtime, "app.log"), log.join(""));
+  await writeFile(join(runtime, "app.log"), log.join("")).catch(() => undefined);
   console.log(`\nנתוני הבדיקה (אפשר למחוק): ${dataDir}`);
   console.log(`לוג האפליקציה: ${join(runtime, "app.log")}`);
   process.exitCode = failures ? 1 : 0;

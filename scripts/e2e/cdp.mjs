@@ -15,16 +15,12 @@ export class CDP {
     this.ws = new WebSocket(url);
     this.nextId = 0;
     this.pending = new Map();
-    this.closed = false;
     this.ws.onmessage = (event) => {
       const message = JSON.parse(event.data);
       const settle = message.id ? this.pending.get(message.id) : undefined;
       if (!settle) return;
       this.pending.delete(message.id);
       settle(message);
-    };
-    this.ws.onclose = () => {
-      this.closed = true;
     };
   }
 
@@ -76,7 +72,7 @@ export class CDP {
   }
 
   close() {
-    if (!this.closed) this.ws.close();
+    this.ws.close();
   }
 }
 
@@ -100,20 +96,14 @@ export async function mainPage({ timeoutMs = 60000 } = {}) {
     try {
       const target = await findTarget();
       if (target) {
-        const page = new CDP(target.webSocketDebuggerUrl);
-        await page.open();
-        for (let attempt = 0; attempt < 80; attempt += 1) {
-          try {
-            if (await page.eval("Boolean(document.querySelector('.app'))")) {
-              current = page;
-              return page;
-            }
-          } catch {
-            // The document can still be swapping while the page loads.
-          }
-          await sleep(150);
+        current = new CDP(target.webSocketDebuggerUrl);
+        await current.open();
+        try {
+          await waitFor("Boolean(document.querySelector('.app'))", true, 12000);
+          return current;
+        } catch {
+          close();
         }
-        page.close();
       }
     } catch (error) {
       lastError = error;

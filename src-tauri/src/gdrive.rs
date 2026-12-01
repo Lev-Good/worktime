@@ -35,7 +35,11 @@ fn http() -> Result<reqwest::Client, String> {
 }
 
 fn token_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    // A test run must not read or overwrite the signed-in Drive token.
+    let dir = match crate::e2e_data_dir().ok().flatten() {
+        Some(dir) => dir,
+        None => app.path().app_data_dir().map_err(|e| e.to_string())?,
+    };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("gdrive-token.json"))
 }
