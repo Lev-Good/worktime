@@ -26,6 +26,22 @@ const registered = new Set(
     .filter(Boolean)
 );
 
+// A command that writes but never announces it leaves every other screen on stale data: that
+// is how a new client failed to appear in the project form. Any command that writes must
+// finish through broadcast() (or emit state-changed) so the app-wide lists refresh.
+const unannounced = [];
+for (const file of ["src-tauri/src/commands.rs", "src-tauri/src/gdrive.rs"]) {
+  const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  for (const block of source.split("#[tauri::command]").slice(1)) {
+    const name = block.match(/pub (?:async )?fn (\w+)/)?.[1];
+    if (!name) continue;
+    const body = block.split(/\n}\n/)[0];
+    if (!/INSERT INTO|UPDATE \w+ SET|DELETE FROM/.test(body)) continue;
+    if (/broadcast\(&app\)|emit\("state-changed"/.test(body)) continue;
+    unannounced.push(`${file}: ${name}`);
+  }
+}
+
 const missing = [...invoked].filter((name) => !registered.has(name)).sort();
 const unused = [...registered].filter((name) => !invoked.has(name)).sort();
 
@@ -33,6 +49,13 @@ console.log(`check-ipc: ${invoked.size} invoked commands, ${registered.size} reg
 
 if (missing.length > 0) {
   console.error(`check-ipc: invoked but not registered: ${missing.join(", ")}`);
+  process.exit(1);
+}
+
+if (unannounced.length > 0) {
+  console.error(
+    `check-ipc: these commands change data but never emit state-changed: ${unannounced.join(", ")}`
+  );
   process.exit(1);
 }
 

@@ -389,7 +389,9 @@ pub fn save_client(app: AppHandle, state: State<'_, AppState>, client: ClientInp
         }
         id
     };
-    crate::tray::refresh(&app);
+    // Screens beyond this one read clients from the app-wide state (a project's client list,
+    // the timer's project picker), so a save has to refresh everyone, not just the tray.
+    broadcast(&app);
     require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
@@ -437,7 +439,7 @@ pub fn delete_client(app: AppHandle, state: State<'_, AppState>, id: String) -> 
         conn.execute("DELETE FROM clients WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
     }
-    crate::tray::refresh(&app);
+    broadcast(&app);
     Ok(())
 }
 
@@ -542,7 +544,8 @@ pub fn save_project(app: AppHandle, state: State<'_, AppState>, project: Project
         }
         id
     };
-    crate::tray::refresh(&app);
+    // Same reason as save_client: the project list feeds the timer picker and quick start.
+    broadcast(&app);
     require_unlocked(&state)?;
     let conn = lock(&state);
     let profile = db::active_profile_id(&conn);
@@ -587,7 +590,7 @@ pub fn delete_project(app: AppHandle, state: State<'_, AppState>, id: String) ->
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
     }
-    crate::tray::refresh(&app);
+    broadcast(&app);
     Ok(())
 }
 
@@ -1990,15 +1993,24 @@ pub fn list_notifications(state: State<'_, AppState>) -> CmdResult<Vec<Notificat
 }
 
 #[tauri::command]
-pub fn mark_notification(state: State<'_, AppState>, id: String, read: bool) -> CmdResult<()> {
-    require_unlocked(&state)?;
-    let conn = lock(&state);
-    let profile = db::active_profile_id(&conn);
-    conn.execute(
-        "UPDATE notifications SET read = ?1 WHERE id = ?2 AND profile_id = ?3",
-        params![read as i64, id, profile],
-    )
-    .map_err(|e| e.to_string())?;
+pub fn mark_notification(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    read: bool,
+) -> CmdResult<()> {
+    {
+        require_unlocked(&state)?;
+        let conn = lock(&state);
+        let profile = db::active_profile_id(&conn);
+        conn.execute(
+            "UPDATE notifications SET read = ?1 WHERE id = ?2 AND profile_id = ?3",
+            params![read as i64, id, profile],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    // The unread count sits in the sidebar, outside this screen.
+    broadcast(&app);
     Ok(())
 }
 
@@ -2110,7 +2122,7 @@ pub fn save_profile(app: AppHandle, state: State<'_, AppState>, profile: Profile
         }
         id
     };
-    crate::tray::refresh(&app);
+    broadcast(&app);
     require_unlocked(&state)?;
     let conn = lock(&state);
     conn.query_row(

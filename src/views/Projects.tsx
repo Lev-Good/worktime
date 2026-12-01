@@ -26,7 +26,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 export default function Projects() {
-  const { currency, clients, notify, reloadKey } = useApp();
+  const { currency, clients, notify, reloadKey, refreshAll } = useApp();
   const [items, setItems] = useState<Project[]>([]);
   const [filter, setFilter] = useState<"active" | "all" | "archived">("active");
   const [draft, setDraft] = useState<ProjectInput | null>(null);
@@ -58,7 +58,8 @@ export default function Projects() {
       await api.saveProject({ ...draft, name: draft.name.trim() });
       notify("הפרויקט נשמר");
       setDraft(null);
-      load();
+      // The timer's project picker reads the app-wide list, so refresh all of it.
+      await refreshAll();
     } catch (error) {
       notify(errorText(error), "error");
     } finally {
@@ -80,7 +81,7 @@ export default function Projects() {
         archived: !project.archived,
       });
       notify(project.archived ? "הפרויקט הוחזר לפעילים" : "הפרויקט הועבר לארכיון");
-      load();
+      await refreshAll();
     } catch (error) {
       notify(errorText(error), "error");
     }
@@ -92,7 +93,7 @@ export default function Projects() {
     try {
       await api.deleteProject(project.id);
       notify("הפרויקט נמחק");
-      load();
+      await refreshAll();
     } catch (error) {
       notify(errorText(error), "error");
     }

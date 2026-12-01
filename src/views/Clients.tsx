@@ -21,7 +21,7 @@ const EMPTY: ClientInput = {
 };
 
 export default function Clients() {
-  const { currency, notify, reloadKey, projects } = useApp();
+  const { currency, notify, reloadKey, projects, refreshAll } = useApp();
   const [items, setItems] = useState<Client[]>([]);
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState<ClientInput | null>(null);
@@ -58,7 +58,8 @@ export default function Clients() {
       await api.saveClient({ ...draft, name: draft.name.trim() });
       notify("הלקוח נשמר");
       setDraft(null);
-      load();
+      // The project form offers this client from the app-wide list, so refresh all of it.
+      await refreshAll();
     } catch (error) {
       notify(errorText(error), "error");
     } finally {
@@ -82,7 +83,7 @@ export default function Clients() {
         archived: !client.archived,
       });
       notify(client.archived ? "הלקוח הוחזר לפעילים" : "הלקוח הועבר לארכיון");
-      load();
+      await refreshAll();
     } catch (error) {
       notify(errorText(error), "error");
     }
@@ -94,7 +95,7 @@ export default function Clients() {
     try {
       await api.deleteClient(client.id);
       notify("הלקוח נמחק");
-      load();
+      await refreshAll();
     } catch (error) {
       notify(errorText(error), "error");
     }
