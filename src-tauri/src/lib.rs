@@ -36,6 +36,28 @@ const FLOATING_MARGIN: f64 = 28.0;
 const REACHABLE_WIDTH: f64 = 80.0;
 const REACHABLE_HEIGHT: f64 = 40.0;
 
+/// True when the end-to-end harness (`scripts/e2e`) started this process.
+///
+/// The harness drives the real window over the WebView2 DevTools protocol, so it needs its own
+/// instance even while the user's WorkTime is open, and it must never touch the real database.
+pub fn e2e_mode() -> bool {
+    std::env::var("WORKTIME_E2E").map(|value| value == "1").unwrap_or(false)
+}
+
+/// The data folder the harness asked for, if any. Everything the app writes goes here, so a
+/// test run can be thrown away without leaving anything behind in the real profile.
+pub fn e2e_data_dir() -> Option<std::path::PathBuf> {
+    if !e2e_mode() {
+        return None;
+    }
+    let dir = std::env::var("WORKTIME_DATA_DIR").ok()?;
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(dir))
+}
+
 /// The saved position of the floating clock, if it still lands on a connected monitor.
 fn saved_floating_position(
     app: &AppHandle,
@@ -176,10 +198,15 @@ pub fn apply_hotkey(app: &AppHandle, enabled: bool) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    // A test instance has to coexist with the real one, so the single-instance guard is
+    // skipped in that mode only.
+    let mut builder = tauri::Builder::default();
+    if !e2e_mode() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::open_main(app, None);
-        }))
+        }));
+    }
+    builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -212,10 +239,13 @@ pub fn run() {
             Some(vec!["--hidden"]),
         ))
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app data dir: {e}"))?;
+            let data_dir = match e2e_data_dir() {
+                Some(dir) => dir,
+                None => app
+                    .path()
+                    .app_data_dir()
+                    .map_err(|e| format!("app data dir: {e}"))?,
+            };
             std::fs::create_dir_all(&data_dir)?;
             let connection = db::open(&data_dir.join("worktime.db"))
                 .map_err(|e| format!("database: {e}"))?;

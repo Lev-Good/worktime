@@ -1863,6 +1863,11 @@ pub async fn download_update(
 }
 
 fn dirs_backup_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    // A test run keeps its exports beside its own database instead of the user's Documents.
+    if let Some(dir) = crate::e2e_data_dir() {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        return Ok(dir);
+    }
     let base = app
         .path()
         .document_dir()
